@@ -132,6 +132,7 @@ h1 span {
 
 .connection-card,
 .build-panel,
+.recording-panel,
 .panel,
 .sources-panel {
   margin-top: 16px;
@@ -306,6 +307,194 @@ button.primary:hover:not(:disabled) {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 7px;
+}
+
+.recording-panel {
+  position: relative;
+}
+
+.recording-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.recording-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.recording-heading strong {
+  color: var(--green-light);
+  font-size: 16px;
+  font-weight: 400;
+}
+
+.recording-status,
+.recording-settings-status {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.recording-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.recording-actions .help-tip {
+  flex: 0 0 auto;
+  margin-left: 0;
+}
+
+.recording-actions > button {
+  min-height: 34px;
+}
+
+.recording-stop {
+  display: inline-grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-color: #58343d;
+  padding: 0;
+  background: rgb(177 63 83 / 28%);
+  color: #ffd8db;
+}
+
+.recording-stop[hidden] {
+  display: none;
+}
+
+.recording-stop:hover:not(:disabled) {
+  border-color: #70414c;
+  background: rgb(190 55 79 / 44%);
+}
+
+.recording-stop > span {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.recording-settings {
+  position: relative;
+}
+
+.recording-settings > summary {
+  list-style: none;
+}
+
+.recording-settings > summary::-webkit-details-marker {
+  display: none;
+}
+
+.recording-settings[open] > summary {
+  border-color: #4d6243;
+  background: rgb(68 89 56 / 28%);
+  color: var(--green-light);
+}
+
+.recording-settings-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  width: min(280px, calc(100vw - 76px));
+  gap: 8px;
+  border: 1px solid #443a4b;
+  border-radius: 10px;
+  padding: 13px;
+  background: #191420;
+  box-shadow: 0 12px 32px rgb(8 5 12 / 44%);
+}
+
+.recording-settings-popover label {
+  color: #ddd7df;
+  font-size: 12px;
+}
+
+.recording-fps-input {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.recording-fps-input input,
+.recording-endpoint {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 8px;
+  background: #120f18;
+  color: var(--text);
+}
+
+.recording-fps-input input {
+  width: 76px;
+}
+
+.recording-endpoint {
+  width: 100%;
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.recording-settings-popover p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.recording-settings-popover .recording-warning {
+  color: var(--warning);
+}
+
+.recording-settings-popover code {
+  color: #d9cedf;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.recording-settings-status {
+  min-height: 1.4em;
+}
+
+.recording-status {
+  margin-top: 9px;
+}
+
+.recording-status[hidden] {
+  display: none;
+}
+
+.recording-status.error,
+.recording-score[data-state="error"] {
+  color: var(--error);
+}
+
+.recording-score {
+  display: block;
+  overflow: hidden;
+  margin-top: 5px;
+  color: var(--green);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recording-score[hidden] {
+  display: none;
+}
+
+.recording-score[data-state="pending"] {
+  color: var(--muted);
 }
 
 .summary {

@@ -7,6 +7,7 @@ import {
   createMessage,
   isColorTweakerMessage,
 } from "../shared/messages.js";
+import { initRecordingControls } from "./recording.js";
 
 const SANDBOX_TYPES = Object.freeze({
   HOST_READY: "ct:build-preview-host-ready",
@@ -63,6 +64,7 @@ const elements = {
   modeBuild: document.getElementById("mode-build"),
   tabPanel: document.getElementById("tab-panel"),
   buildPanel: document.getElementById("build-panel"),
+  recordingPanel: document.getElementById("recording-panel"),
   buildDropZone: document.getElementById("build-drop-zone"),
   buildFilesInput: document.getElementById("build-files-input"),
   buildFileSummary: document.getElementById("build-file-summary"),
@@ -95,6 +97,15 @@ const elements = {
   sourceEditor: document.getElementById("source-editor"),
   reloadSource: document.getElementById("reload-source"),
   applySource: document.getElementById("apply-source"),
+  recordTab: document.getElementById("record-tab"),
+  stopRecording: document.getElementById("stop-recording"),
+  recordingSettings: document.getElementById("recording-settings"),
+  recordingFps: document.getElementById("recording-fps"),
+  recordingEndpoint: document.getElementById("recording-endpoint"),
+  saveRecordingSettings: document.getElementById("save-recording-settings"),
+  recordingSettingsStatus: document.getElementById("recording-settings-status"),
+  recordingStatus: document.getElementById("recording-status"),
+  recordingScore: document.getElementById("recording-score"),
 };
 
 function clearPanelAnimationStyles(content) {
@@ -228,6 +239,7 @@ function navigationSections() {
   return [
     elements.sidepanelTop,
     controls,
+    elements.recordingPanel,
     elements.colorsPanel,
     elements.sourcesPanel,
   ].filter((section) => section && !section.hidden);
@@ -1489,6 +1501,33 @@ chrome.runtime.onMessage.addListener((message) => {
 
 setupCollapsiblePanel(elements.colorsPanel);
 setupCollapsiblePanel(elements.sourcesPanel);
+initRecordingControls({
+  elements: {
+    record: elements.recordTab,
+    stop: elements.stopRecording,
+    settings: elements.recordingSettings,
+    fps: elements.recordingFps,
+    endpoint: elements.recordingEndpoint,
+    saveSettings: elements.saveRecordingSettings,
+    settingsStatus: elements.recordingSettingsStatus,
+    status: elements.recordingStatus,
+    score: elements.recordingScore,
+  },
+  beforeRecording: stopCurrentInspector,
+  resolveTargetTab: async () => {
+    if (activeMode === "build") {
+      if (!buildLoaded) throw new Error("Load a build before recording its preview.");
+      await ensureBuildPreviewTab(true);
+      if (!Number.isInteger(previewTabId)) {
+        throw new Error("The build preview tab is not available.");
+      }
+      return previewTabId;
+    }
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!Number.isInteger(tab?.id)) throw new Error("No active tab is available.");
+    return tab.id;
+  },
+});
 for (const button of elements.quickNavButtons) {
   button.addEventListener("click", () => {
     navigateToSection(button.dataset.navDirection);

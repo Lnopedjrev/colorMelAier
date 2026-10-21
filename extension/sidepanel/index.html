@@ -61,6 +61,77 @@
         </div>
         <div id="build-status" class="status" aria-live="polite"></div>
       </section>
+      <section id="recording-panel" class="recording-panel">
+        <div class="recording-heading">
+          <div class="recording-title">
+            <strong>Recording</strong>
+          </div>
+          <div class="recording-actions">
+            <span
+              class="help-tip"
+              role="img"
+              tabindex="0"
+              aria-label="About recording"
+              data-tooltip="Record the selected current tab or uploaded-build preview for up to five seconds. The video downloads automatically; optional endpoint scoring is available in settings."
+            >?</span>
+            <button
+              id="record-tab"
+              class="primary icon-button"
+              type="button"
+              aria-label="Record the selected tab for up to five seconds"
+              data-tooltip="Record the selected tab for up to five seconds"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="6" width="13" height="12" rx="2"></rect>
+                <path d="m16 10 5-3v10l-5-3"></path>
+              </svg>
+            </button>
+            <button
+              id="stop-recording"
+              class="recording-stop"
+              type="button"
+              aria-label="Stop recording"
+              data-tooltip="Stop recording"
+              hidden
+            >
+              <span aria-hidden="true"></span>
+            </button>
+            <details id="recording-settings" class="recording-settings">
+              <summary
+                class="icon-button"
+                aria-label="Recording settings"
+                data-tooltip="Recording settings"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3"></circle>
+                  <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.6v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"></path>
+                </svg>
+              </summary>
+              <div class="recording-settings-popover">
+                <label for="recording-fps">Capture frame rate</label>
+                <div class="recording-fps-input">
+                  <input id="recording-fps" type="number" min="1" max="60" step="1" value="30">
+                  <span>FPS</span>
+                </div>
+                <p class="recording-warning">Above 30 FPS increases encoder load and may reduce smoothness or output quality.</p>
+                <label for="recording-endpoint">Scoring endpoint</label>
+                <input
+                  id="recording-endpoint"
+                  class="recording-endpoint"
+                  type="url"
+                  inputmode="url"
+                  placeholder="https://example.com/score"
+                >
+                <p>Leave empty to disable scoring. The endpoint receives multipart fields <code>video</code> and <code>fps</code>.</p>
+                <button id="save-recording-settings" type="button">Save settings</button>
+                <div id="recording-settings-status" class="recording-settings-status" aria-live="polite"></div>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div id="recording-status" class="recording-status" aria-live="polite" hidden></div>
+        <output id="recording-score" class="recording-score" aria-live="polite" hidden></output>
+      </section>
       <section id="scan-summary" class="summary" aria-label="Scan summary" hidden>
         <span><strong id="source-count">0</strong> sources</span>
         <span><strong id="color-count">0</strong> colors</span>

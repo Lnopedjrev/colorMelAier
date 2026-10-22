@@ -12,6 +12,16 @@ export const MESSAGE_TYPES = Object.freeze({
   INSPECT_START: "ct:inspect-start",
   INSPECT_STOP: "ct:inspect-stop",
   INSPECT_RESULT: "ct:inspect-result",
+  RECORDING_START: "ct:recording-start",
+  RECORDING_STOP: "ct:recording-stop",
+  RECORDING_GET_STATE: "ct:recording-get-state",
+  RECORDING_STATE: "ct:recording-state",
+  OFFSCREEN_RECORDING_START: "ct:offscreen-recording-start",
+  OFFSCREEN_RECORDING_STOP: "ct:offscreen-recording-stop",
+  OFFSCREEN_RECORDING_STARTED: "ct:offscreen-recording-started",
+  OFFSCREEN_RECORDING_CAPTURED: "ct:offscreen-recording-captured",
+  OFFSCREEN_RECORDING_SCORE: "ct:offscreen-recording-score",
+  OFFSCREEN_RECORDING_ERROR: "ct:offscreen-recording-error",
   ERROR: "ct:error",
 });
 

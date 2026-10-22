@@ -6,9 +6,12 @@
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
+    "downloads",
+    "offscreen",
     "scripting",
     "sidePanel",
     "storage",
+    "tabCapture",
     "tabs",
     "webNavigation"
   ],

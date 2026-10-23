@@ -61,6 +61,8 @@ export function createCssSourceStore(dependencies) {
       name: source.name || id,
       kind: source.kind || "inline",
       text: source.text || "",
+      syncedText: source.syncedText ?? existing?.syncedText ?? source.text ?? "",
+      appliedText: source.appliedText ?? existing?.appliedText ?? source.text ?? "",
       order: source.order ?? state.cssSources.length,
       href: source.href || null,
       owner: source.owner ?? null,
@@ -124,12 +126,30 @@ export function createCssSourceStore(dependencies) {
   }
 
   function getCssSourceUpdates() {
-    return state.cssSources.map((source) => ({
-      id: source.id,
-      kind: source.kind,
-      sourceText: source.text,
-      text: processedSourceText(source),
-    }));
+    const updates = [];
+    for (const source of state.cssSources) {
+      const text = processedSourceText(source);
+      if (source.text === source.syncedText && text === source.appliedText) {
+        continue;
+      }
+      updates.push({
+        id: source.id,
+        kind: source.kind,
+        expectedText: source.syncedText,
+        sourceText: source.text,
+        text,
+      });
+    }
+    return updates;
+  }
+
+  function markUpdatesApplied(updates) {
+    for (const update of updates || []) {
+      const source = state.cssSources.find((item) => item.id === update.id);
+      if (!source) continue;
+      source.syncedText = update.sourceText;
+      source.appliedText = update.text;
+    }
   }
 
   function getCombinedCss(processed = false) {
@@ -206,6 +226,7 @@ export function createCssSourceStore(dependencies) {
     rebuildChangedColorEntries,
     processedSourceText,
     getCssSourceUpdates,
+    markUpdatesApplied,
     getCombinedCss,
     getFlattenedCss,
     getCssEditorText,

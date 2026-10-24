@@ -791,8 +791,10 @@ async function applyStoreNow(store) {
   if (!storeIsEditable(store)) return;
   try {
     const updates = store.sourceStore.getCssSourceUpdates();
+    if (!updates.length) return;
     if (store.scope === "build") {
       postToBuildPreview(SANDBOX_TYPES.APPLY, { updates });
+      store.sourceStore.markUpdatesApplied(updates);
       setBuildStatus("Changes applied to the uploaded build.", "success");
       return;
     }
@@ -808,6 +810,7 @@ async function applyStoreNow(store) {
         },
       };
     }
+    store.sourceStore.markUpdatesApplied(updates);
     setTabStatus("Changes applied to the current tab.", "success");
   } catch (error) {
     setStatus(error.message, "error");

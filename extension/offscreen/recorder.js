@@ -14,13 +14,20 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function recordingFormat() {
-  const formats = [
+function recordingFormat(preferMp4 = false) {
+  const webmFormats = [
     { mimeType: "video/webm;codecs=vp9", extension: "webm" },
     { mimeType: "video/webm;codecs=vp8", extension: "webm" },
     { mimeType: "video/webm", extension: "webm" },
+  ];
+  const mp4Formats = [
+    { mimeType: "video/mp4;codecs=avc1.42E01E", extension: "mp4" },
+    { mimeType: "video/mp4;codecs=avc1", extension: "mp4" },
     { mimeType: "video/mp4", extension: "mp4" },
   ];
+  const formats = preferMp4
+    ? [...mp4Formats, ...webmFormats]
+    : [...webmFormats, ...mp4Formats];
   if (typeof MediaRecorder.isTypeSupported !== "function") {
     return { mimeType: "", extension: "webm" };
   }
@@ -107,8 +114,21 @@ function send(type, payload = {}) {
 }
 
 function stopActiveRecording() {
-  const recorder = activeRecording?.recorder;
-  if (recorder && recorder.state !== "inactive") recorder.stop();
+  const recording = activeRecording;
+  if (!recording) return;
+  if (recording.recorder.state !== "inactive") {
+    if (recording.recorder.state === "recording") {
+      recording.recorder.requestData();
+    }
+    recording.recorder.stop();
+    return;
+  }
+  recording.stream.getTracks().forEach((track) => track.stop());
+  activeRecording = null;
+  send(MESSAGE_TYPES.OFFSCREEN_RECORDING_ERROR, {
+    recordingId: recording.id,
+    error: "Recording stopped before the first frame arrived.",
+  }).catch(() => {});
 }
 
 async function finishRecording(recording) {
@@ -166,12 +186,83 @@ async function finishRecording(recording) {
   }
 }
 
+function createRecording({
+  id,
+  endpoint,
+  frameRate,
+  stream,
+  mode,
+  canvas = null,
+  context = null,
+}) {
+  const format = recordingFormat(mode === "screencast");
+  const recorder = format.mimeType
+    ? new MediaRecorder(stream, { mimeType: format.mimeType })
+    : new MediaRecorder(stream);
+  const recording = {
+    id,
+    endpoint,
+    frameRate,
+    format,
+    recorder,
+    stream,
+    mode,
+    canvas,
+    context,
+    chunks: [],
+    started: false,
+    stopTimer: null,
+  };
+  activeRecording = recording;
+
+  recorder.addEventListener("dataavailable", (event) => {
+    if (event.data.size) recording.chunks.push(event.data);
+  });
+  recorder.addEventListener("stop", () => finishRecording(recording), {
+    once: true,
+  });
+  recorder.addEventListener(
+    "error",
+    (event) => {
+      send(MESSAGE_TYPES.OFFSCREEN_RECORDING_ERROR, {
+        recordingId: recording.id,
+        error: event.error?.message || "MediaRecorder failed.",
+      }).catch(() => {});
+      stopActiveRecording();
+    },
+    { once: true },
+  );
+  if (mode === "tabCapture") {
+    stream.getVideoTracks()[0]?.addEventListener("ended", stopActiveRecording, {
+      once: true,
+    });
+  }
+  return recording;
+}
+
+async function beginRecording(recording) {
+  if (recording.started || activeRecording !== recording) return;
+  recording.started = true;
+  recording.startedAt = performance.now();
+  recording.recorder.start(250);
+  recording.stopTimer = setTimeout(stopActiveRecording, MAX_RECORDING_MS);
+  await send(MESSAGE_TYPES.OFFSCREEN_RECORDING_STARTED, {
+    recordingId: recording.id,
+    startedAt: Date.now(),
+    frameRate: recording.frameRate,
+  });
+}
+
+function selectedFrameRate(value) {
+  return Math.min(
+    MAX_FRAME_RATE,
+    Math.max(MIN_FRAME_RATE, Math.round(Number(value) || 30)),
+  );
+}
+
 async function startRecording(message) {
   if (activeRecording) throw new Error("A recording is already in progress.");
-  const frameRate = Math.min(
-    MAX_FRAME_RATE,
-    Math.max(MIN_FRAME_RATE, Math.round(Number(message.frameRate) || 30)),
-  );
+  const frameRate = selectedFrameRate(message.frameRate);
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -185,51 +276,14 @@ async function startRecording(message) {
       },
     });
     await waitForCapturedFrame(stream);
-
-    const format = recordingFormat();
-    const recorder = format.mimeType
-      ? new MediaRecorder(stream, { mimeType: format.mimeType })
-      : new MediaRecorder(stream);
-    const recording = {
+    const recording = createRecording({
       id: message.recordingId,
       endpoint: message.endpoint || "",
       frameRate,
-      format,
-      recorder,
       stream,
-      chunks: [],
-      stopTimer: null,
-    };
-    activeRecording = recording;
-
-    recorder.addEventListener("dataavailable", (event) => {
-      if (event.data.size) recording.chunks.push(event.data);
+      mode: "tabCapture",
     });
-    recorder.addEventListener("stop", () => finishRecording(recording), {
-      once: true,
-    });
-    recorder.addEventListener(
-      "error",
-      (event) => {
-        send(MESSAGE_TYPES.OFFSCREEN_RECORDING_ERROR, {
-          recordingId: recording.id,
-          error: event.error?.message || "MediaRecorder failed.",
-        }).catch(() => {});
-        stopActiveRecording();
-      },
-      { once: true },
-    );
-    stream.getVideoTracks()[0]?.addEventListener("ended", stopActiveRecording, {
-      once: true,
-    });
-
-    recorder.start();
-    recording.stopTimer = setTimeout(stopActiveRecording, MAX_RECORDING_MS);
-    await send(MESSAGE_TYPES.OFFSCREEN_RECORDING_STARTED, {
-      recordingId: recording.id,
-      startedAt: Date.now(),
-      frameRate,
-    });
+    await beginRecording(recording);
     return { ok: true };
   } catch (error) {
     stream?.getTracks().forEach((track) => track.stop());
@@ -238,11 +292,74 @@ async function startRecording(message) {
   }
 }
 
+function decodedImageBlob(encoded) {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new Blob([bytes], { type: "image/jpeg" });
+}
+
+function prepareScreencastRecording(message) {
+  if (activeRecording) throw new Error("A recording is already in progress.");
+  const frameRate = selectedFrameRate(message.frameRate);
+  const width = Math.max(1, Math.min(8192, Math.round(Number(message.width) || 1280)));
+  const height = Math.max(1, Math.min(8192, Math.round(Number(message.height) || 720)));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d", { alpha: false });
+  if (!context) throw new Error("Unable to create the screencast canvas.");
+  context.fillStyle = "#000";
+  context.fillRect(0, 0, width, height);
+  const stream = canvas.captureStream(frameRate);
+  createRecording({
+    id: message.recordingId,
+    endpoint: message.endpoint || "",
+    frameRate,
+    stream,
+    mode: "screencast",
+    canvas,
+    context,
+  });
+  return { ok: true };
+}
+
+async function drawScreencastFrame(message) {
+  const recording = activeRecording;
+  if (
+    !recording ||
+    recording.mode !== "screencast" ||
+    message.recordingId !== recording.id
+  ) {
+    return { ok: false, error: "This screencast is no longer active." };
+  }
+  const bitmap = await createImageBitmap(decodedImageBlob(message.data));
+  try {
+    recording.context.drawImage(
+      bitmap,
+      0,
+      0,
+      recording.canvas.width,
+      recording.canvas.height,
+    );
+  } finally {
+    bitmap.close();
+  }
+  await beginRecording(recording);
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isColorTweakerMessage(message) || sender.id !== chrome.runtime.id) return false;
   let task = null;
   if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_START) {
-    task = startRecording(message);
+    task = message.mode === "screencast"
+      ? Promise.resolve(prepareScreencastRecording(message))
+      : startRecording(message);
+  } else if (message.type === MESSAGE_TYPES.OFFSCREEN_SCREENCAST_FRAME) {
+    task = drawScreencastFrame(message);
   } else if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_STOP) {
     if (
       activeRecording &&

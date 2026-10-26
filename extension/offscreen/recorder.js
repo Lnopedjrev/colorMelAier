@@ -14,20 +14,15 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function recordingFormat(preferMp4 = false) {
-  const webmFormats = [
+function recordingFormat() {
+  const formats = [
     { mimeType: "video/webm;codecs=vp9", extension: "webm" },
     { mimeType: "video/webm;codecs=vp8", extension: "webm" },
     { mimeType: "video/webm", extension: "webm" },
-  ];
-  const mp4Formats = [
     { mimeType: "video/mp4;codecs=avc1.42E01E", extension: "mp4" },
     { mimeType: "video/mp4;codecs=avc1", extension: "mp4" },
     { mimeType: "video/mp4", extension: "mp4" },
   ];
-  const formats = preferMp4
-    ? [...mp4Formats, ...webmFormats]
-    : [...webmFormats, ...mp4Formats];
   if (typeof MediaRecorder.isTypeSupported !== "function") {
     return { mimeType: "", extension: "webm" };
   }
@@ -116,6 +111,8 @@ function send(type, payload = {}) {
 function stopActiveRecording() {
   const recording = activeRecording;
   if (!recording) return;
+  clearInterval(recording.frameTimer);
+  recording.frameTimer = null;
   if (recording.recorder.state !== "inactive") {
     if (recording.recorder.state === "recording") {
       recording.recorder.requestData();
@@ -195,7 +192,7 @@ function createRecording({
   canvas = null,
   context = null,
 }) {
-  const format = recordingFormat(mode === "screencast");
+  const format = recordingFormat();
   const recorder = format.mimeType
     ? new MediaRecorder(stream, { mimeType: format.mimeType })
     : new MediaRecorder(stream);
@@ -212,6 +209,8 @@ function createRecording({
     chunks: [],
     started: false,
     stopTimer: null,
+    frameTimer: null,
+    frameTrack: mode === "screencast" ? stream.getVideoTracks()[0] : null,
   };
   activeRecording = recording;
 
@@ -245,6 +244,13 @@ async function beginRecording(recording) {
   recording.started = true;
   recording.startedAt = performance.now();
   recording.recorder.start(250);
+  if (typeof recording.frameTrack?.requestFrame === "function") {
+    recording.frameTrack.requestFrame();
+    recording.frameTimer = setInterval(
+      () => recording.frameTrack?.requestFrame?.(),
+      1000 / recording.frameRate,
+    );
+  }
   recording.stopTimer = setTimeout(stopActiveRecording, MAX_RECORDING_MS);
   await send(MESSAGE_TYPES.OFFSCREEN_RECORDING_STARTED, {
     recordingId: recording.id,
@@ -313,7 +319,11 @@ function prepareScreencastRecording(message) {
   if (!context) throw new Error("Unable to create the screencast canvas.");
   context.fillStyle = "#000";
   context.fillRect(0, 0, width, height);
-  const stream = canvas.captureStream(frameRate);
+  let stream = canvas.captureStream(0);
+  if (typeof stream.getVideoTracks()[0]?.requestFrame !== "function") {
+    stream.getTracks().forEach((track) => track.stop());
+    stream = canvas.captureStream(frameRate);
+  }
   createRecording({
     id: message.recordingId,
     endpoint: message.endpoint || "",
@@ -348,6 +358,7 @@ async function drawScreencastFrame(message) {
     bitmap.close();
   }
   await beginRecording(recording);
+  recording.frameTrack?.requestFrame?.();
   return { ok: true };
 }
 

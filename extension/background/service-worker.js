@@ -7,17 +7,18 @@ import {
 const SESSION_STORAGE_KEY = "colorTweakerTabSessions";
 const RECORDING_STATE_KEY = "colorTweakerRecordingState";
 const OFFSCREEN_RECORDER_PATH = "offscreen/recorder.html";
+const PANEL_REFLOW_DELAY_MS = 450;
 const FRAME_SOURCE_ID_RE = /^frame-(\d+)-([^:]+):(.*)$/s;
 const sessions = new Map();
 let persistQueue = Promise.resolve();
 let recordingState = { status: "idle" };
 let creatingOffscreenRecorder = null;
+let debuggerCapture = null;
+const cancelledRecordingIds = new Set();
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.sidePanel
-    .setPanelBehavior({ openPanelOnActionClick: true })
-    .catch((error) => console.error("Unable to configure side panel", error));
-});
+chrome.sidePanel
+  .setPanelBehavior({ openPanelOnActionClick: false })
+  .catch((error) => console.error("Unable to configure side panel", error));
 
 const sessionsReady = chrome.storage.session
   .get(SESSION_STORAGE_KEY)
@@ -32,7 +33,54 @@ const recordingStateReady = chrome.storage.session
   .get(RECORDING_STATE_KEY)
   .then((result) => {
     recordingState = result[RECORDING_STATE_KEY] || { status: "idle" };
-  });
+  })
+  .then(() => syncRecordingAction(recordingState));
+
+function recordingCanStop(state = recordingState) {
+  return ["starting", "recording"].includes(state.status);
+}
+
+function assertRecordingNotCancelled(recordingId) {
+  if (cancelledRecordingIds.has(recordingId)) {
+    throw new Error("Recording was stopped.");
+  }
+}
+
+async function syncRecordingAction(state) {
+  const canStop = recordingCanStop(state);
+  const stopping = state.status === "stopping";
+  await Promise.all([
+    chrome.action.setBadgeText({ text: canStop ? "STOP" : stopping ? "…" : "" }),
+    chrome.action.setBadgeBackgroundColor({ color: canStop ? "#b4233c" : "#64566f" }),
+    chrome.action.setTitle({
+      title: canStop
+        ? "Stop ColorTweaker recording"
+        : stopping
+          ? "Finishing ColorTweaker recording"
+          : "Open ColorTweaker",
+    }),
+  ]);
+}
+
+chrome.action.onClicked.addListener((tab) => {
+  if (recordingCanStop()) {
+    stopTabRecording().catch((error) =>
+      console.error("ColorTweaker action failed", error),
+    );
+    return;
+  }
+  if (recordingState.status === "stopping") return;
+  if (!Number.isInteger(tab.windowId)) {
+    console.error(
+      "ColorTweaker action failed",
+      new Error("The active browser window is unavailable."),
+    );
+    return;
+  }
+  chrome.sidePanel
+    .open({ windowId: tab.windowId })
+    .catch((error) => console.error("ColorTweaker action failed", error));
+});
 
 function publicRecordingState() {
   return { ...recordingState };
@@ -43,6 +91,7 @@ async function publishRecordingState(nextState) {
   await chrome.storage.session.set({
     [RECORDING_STATE_KEY]: recordingState,
   });
+  await syncRecordingAction(recordingState);
   chrome.runtime
     .sendMessage(
       createMessage(MESSAGE_TYPES.RECORDING_STATE, {
@@ -77,6 +126,33 @@ function frameRate(value) {
   return parsed;
 }
 
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function closePanelBeforeRecording(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  let closed = false;
+
+  if (typeof chrome.sidePanel?.close === "function") {
+    try {
+      await chrome.sidePanel.close({ windowId: tab.windowId });
+      closed = true;
+    } catch {
+      // Fall through to the side panel's own close handler for older/unsupported cases.
+    }
+  }
+
+  if (!closed) {
+    await chrome.runtime
+      .sendMessage(createMessage(MESSAGE_TYPES.RECORDING_CLOSE_PANEL))
+      .catch(() => {});
+  }
+
+  // Let the captured tab expand and finish the browser's side-panel transition.
+  await delay(PANEL_REFLOW_DELAY_MS);
+}
+
 async function ensureOffscreenRecorder() {
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_RECORDER_PATH);
   const contexts = await chrome.runtime.getContexts({
@@ -99,6 +175,95 @@ async function ensureOffscreenRecorder() {
   await creatingOffscreenRecorder;
 }
 
+async function stopDebuggerCapture(recordingId, stopRecorder = false) {
+  const capture = debuggerCapture;
+  if (!capture || (recordingId && capture.recordingId !== recordingId)) return;
+  debuggerCapture = null;
+  clearTimeout(capture.startTimeout);
+  try {
+    await chrome.debugger.sendCommand(capture.target, "Page.stopScreencast");
+  } catch {
+    // The target may already have stopped or detached.
+  }
+  try {
+    await chrome.debugger.detach(capture.target);
+  } catch {
+    // The debugger may already have detached with the tab.
+  }
+  if (stopRecorder) {
+    await chrome.runtime
+      .sendMessage(
+        createMessage(MESSAGE_TYPES.OFFSCREEN_RECORDING_STOP, {
+          recordingId: capture.recordingId,
+        }),
+      )
+      .catch(() => {});
+  }
+}
+
+async function failDebuggerCapture(capture, error) {
+  if (debuggerCapture !== capture) return;
+  await stopDebuggerCapture(capture.recordingId, true);
+  await publishRecordingState({
+    ...recordingState,
+    status: "error",
+    error: error?.message || "The tab screencast failed.",
+    completedAt: Date.now(),
+  });
+}
+
+chrome.debugger.onEvent.addListener((source, method, parameters) => {
+  const capture = debuggerCapture;
+  if (
+    !capture ||
+    source.tabId !== capture.tabId ||
+    method !== "Page.screencastFrame"
+  ) {
+    return;
+  }
+  capture.frameQueue = capture.frameQueue
+    .then(async () => {
+      if (debuggerCapture !== capture) return;
+      try {
+        const response = await chrome.runtime.sendMessage(
+          createMessage(MESSAGE_TYPES.OFFSCREEN_SCREENCAST_FRAME, {
+            recordingId: capture.recordingId,
+            data: parameters.data,
+          }),
+        );
+        if (!response?.ok) {
+          throw new Error(response?.error || "The screencast frame was rejected.");
+        }
+      } finally {
+        await chrome.debugger
+          .sendCommand(capture.target, "Page.screencastFrameAck", {
+            sessionId: parameters.sessionId,
+          })
+          .catch(() => {});
+      }
+    })
+    .catch((error) => failDebuggerCapture(capture, error));
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  const capture = debuggerCapture;
+  if (!capture || source.tabId !== capture.tabId) return;
+  debuggerCapture = null;
+  chrome.runtime
+    .sendMessage(
+      createMessage(MESSAGE_TYPES.OFFSCREEN_RECORDING_STOP, {
+        recordingId: capture.recordingId,
+      }),
+    )
+    .catch(() => {});
+  publishRecordingState({
+    ...recordingState,
+    status: "error",
+    error: `Tab recording was detached (${reason || "unknown reason"}).`,
+    completedAt: Date.now(),
+  }).catch(() => {});
+});
+
 async function startTabRecording(message) {
   await recordingStateReady;
   if (recordingIsBusy()) throw new Error("A recording is already in progress.");
@@ -114,7 +279,7 @@ async function startTabRecording(message) {
     tabId: message.tabId,
     frameRate: selectedFrameRate,
     maxDurationMs: 5000,
-    source: "tabCapture",
+    source: "debugger",
     score: null,
     scoreError: "",
     error: "",
@@ -122,24 +287,58 @@ async function startTabRecording(message) {
 
   try {
     await ensureOffscreenRecorder();
-    const streamId = await chrome.tabCapture.getMediaStreamId({
-      targetTabId: message.tabId,
-    });
+    assertRecordingNotCancelled(recordingId);
+    const targetTab = await chrome.tabs.get(message.tabId);
+    const target = { tabId: message.tabId };
+    await chrome.debugger.attach(target, "1.3");
+    const capture = {
+      recordingId,
+      tabId: message.tabId,
+      target,
+      frameQueue: Promise.resolve(),
+      startTimeout: null,
+    };
+    debuggerCapture = capture;
+    capture.startTimeout = setTimeout(() => {
+      failDebuggerCapture(
+        capture,
+        new Error("The tab did not produce a screencast frame in time."),
+      );
+    }, 5000);
+    assertRecordingNotCancelled(recordingId);
+    await chrome.debugger.sendCommand(target, "Page.enable");
+    await closePanelBeforeRecording(message.tabId);
+    assertRecordingNotCancelled(recordingId);
+    const metrics = await chrome.debugger.sendCommand(target, "Page.getLayoutMetrics");
+    const viewport = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+    const width = Math.max(1, Math.round(viewport.clientWidth || 1280));
+    const height = Math.max(1, Math.round(viewport.clientHeight || 720));
     const response = await chrome.runtime.sendMessage(
       createMessage(MESSAGE_TYPES.OFFSCREEN_RECORDING_START, {
         recordingId,
-        streamId,
+        mode: "screencast",
         frameRate: selectedFrameRate,
         endpoint,
+        width,
+        height,
       }),
     );
     if (!response?.ok) {
       throw new Error(response?.error || "The offscreen recorder did not start.");
     }
+    assertRecordingNotCancelled(recordingId);
+    await chrome.debugger.sendCommand(target, "Page.startScreencast", {
+      format: "jpeg",
+      quality: 82,
+      maxWidth: width,
+      maxHeight: height,
+      everyNthFrame: 1,
+    });
     return { ok: true, state: publicRecordingState() };
   } catch (error) {
+    cancelledRecordingIds.delete(recordingId);
+    await stopDebuggerCapture(recordingId, true);
     await publishRecordingState({ status: "idle" });
-    error.fallbackAllowed = true;
     throw error;
   }
 }
@@ -148,7 +347,9 @@ async function stopTabRecording() {
   await recordingStateReady;
   if (!recordingIsBusy()) return { ok: true, state: publicRecordingState() };
   const recordingId = recordingState.recordingId;
+  cancelledRecordingIds.add(recordingId);
   await publishRecordingState({ ...recordingState, status: "stopping" });
+  await stopDebuggerCapture(recordingId);
   const response = await chrome.runtime.sendMessage(
     createMessage(MESSAGE_TYPES.OFFSCREEN_RECORDING_STOP, { recordingId }),
   );
@@ -174,6 +375,7 @@ function validScore(score) {
 async function handleRecordingMessage(message, sender) {
   await recordingStateReady;
   if (message.type === MESSAGE_TYPES.RECORDING_GET_STATE) {
+    await ensureOffscreenRecorder();
     return { ok: true, state: publicRecordingState() };
   }
   if (message.type === MESSAGE_TYPES.RECORDING_START) {
@@ -188,6 +390,10 @@ async function handleRecordingMessage(message, sender) {
     return { ok: false, error: "This recording is no longer active." };
   }
   if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_STARTED) {
+    if (debuggerCapture?.recordingId === message.recordingId) {
+      clearTimeout(debuggerCapture.startTimeout);
+      debuggerCapture.startTimeout = null;
+    }
     return {
       ok: true,
       state: await publishRecordingState({
@@ -198,6 +404,8 @@ async function handleRecordingMessage(message, sender) {
     };
   }
   if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_CAPTURED) {
+    cancelledRecordingIds.delete(message.recordingId);
+    await stopDebuggerCapture(message.recordingId);
     const filename = String(message.filename || "color-tweaker-recording.webm")
       .replace(/[\\/:*?"<>|]+/g, "-")
       .replace(/^\.+/, "");
@@ -219,6 +427,7 @@ async function handleRecordingMessage(message, sender) {
     };
   }
   if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_SCORE) {
+    cancelledRecordingIds.delete(message.recordingId);
     if (!message.error && !validScore(message.score)) {
       throw new Error("The recorder returned an invalid score.");
     }
@@ -234,6 +443,8 @@ async function handleRecordingMessage(message, sender) {
     };
   }
   if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_ERROR) {
+    cancelledRecordingIds.delete(message.recordingId);
+    await stopDebuggerCapture(message.recordingId);
     return {
       ok: true,
       state: await publishRecordingState({
@@ -992,7 +1203,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         ok: false,
         error: error.message,
-        fallbackAllowed: Boolean(error.fallbackAllowed),
       }),
     );
   return true;

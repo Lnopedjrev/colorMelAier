@@ -544,6 +544,25 @@
       );
     }
 
+    function linkedPatchNonce(owner) {
+      if (owner?.nonce) return owner.nonce;
+      const root = owner?.getRootNode?.() || document;
+      const local = root.querySelector?.("style[nonce], link[nonce]");
+      if (local?.nonce) return local.nonce;
+      const documentSource = document.querySelector("style[nonce], link[nonce]");
+      return documentSource?.nonce || "";
+    }
+
+    function prepareLinkedPatch(record) {
+      const patch = document.createElement("style");
+      patch.dataset.ctManaged = "true";
+      patch.media = record.owner.media || "";
+      patch.title = record.owner.title || "";
+      const nonce = linkedPatchNonce(record.owner);
+      if (nonce) patch.nonce = nonce;
+      return patch;
+    }
+
     function applyUpdates(updates) {
       applying = true;
       observer?.disconnect();
@@ -564,13 +583,18 @@
             if (!record.owner?.isConnected) continue;
             let patch = record.patch;
             if (!patch) {
-              patch = document.createElement("style");
-              patch.dataset.ctManaged = "true";
+              patch = prepareLinkedPatch(record);
               record.owner.after(patch);
-              record.owner.disabled = true;
               record.patch = patch;
             }
+            patch.media = record.owner.media || "";
             patch.textContent = update.text;
+            if (!patch.sheet) {
+              patch.remove();
+              record.patch = null;
+              continue;
+            }
+            record.owner.disabled = true;
             record.lastAppliedText = patch.textContent;
           } else if (record.owner?.isConnected) {
             record.owner.textContent = update.text;

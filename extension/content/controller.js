@@ -524,6 +524,36 @@
     if (!applyingUpdates) scheduleFullScan();
   }
 
+  function linkedPatchNonce(owner) {
+    if (owner?.nonce) return owner.nonce;
+    const root = owner?.getRootNode?.() || document;
+    const local = root.querySelector?.("style[nonce], link[nonce]");
+    if (local?.nonce) return local.nonce;
+    const documentSource = document.querySelector("style[nonce], link[nonce]");
+    return documentSource?.nonce || "";
+  }
+
+  function prepareLinkedPatch(record) {
+    const patch = document.createElement("style");
+    patch.dataset.ctManaged = "true";
+    patch.media = record.owner.media || "";
+    patch.title = record.owner.title || "";
+    const nonce = linkedPatchNonce(record.owner);
+    if (nonce) patch.nonce = nonce;
+    return patch;
+  }
+
+  function assertCurrentSource(record, update) {
+    if (
+      typeof update.expectedText === "string" &&
+      update.expectedText !== record.baseText
+    ) {
+      throw new Error(
+        `CSS source ${record.name} changed after it was scanned. Rescan before applying the edit.`,
+      );
+    }
+  }
+
   function applyUpdate(record, update) {
     if (
       typeof update.sourceText === "string" &&
@@ -547,12 +577,21 @@
     } else if (record.kind === "linked") {
       if (!record.owner?.isConnected) return;
       if (!record.patch) {
-        record.patch = document.createElement("style");
-        record.patch.dataset.ctManaged = "true";
+        record.patch = prepareLinkedPatch(record);
         record.owner.after(record.patch);
       }
-      record.owner.disabled = true;
+      record.patch.media = record.owner.media || "";
       record.patch.textContent = nextText;
+      if (!record.patch.sheet) {
+        record.patch.remove();
+        record.patch = null;
+        record.owner.disabled = record.originalDisabled;
+        throw new Error(
+          `The page blocked the edited stylesheet ${record.name}. The original stylesheet was left unchanged.`,
+        );
+      }
+      record.patch.sheet.disabled = Boolean(record.originalDisabled);
+      record.owner.disabled = true;
       record.lastAppliedText = record.patch.textContent;
     } else {
       if (!record.owner?.isConnected) return;
@@ -566,6 +605,11 @@
     applyingUpdates = true;
     observer?.disconnect();
     try {
+      for (const update of updates || []) {
+        const record = records.get(update.id);
+        if (!record || typeof update.text !== "string") continue;
+        assertCurrentSource(record, update);
+      }
       for (const update of updates || []) {
         const record = records.get(update.id);
         if (!record || typeof update.text !== "string") continue;

@@ -8,6 +8,8 @@ const SESSION_STORAGE_KEY = "colorTweakerTabSessions";
 const RECORDING_STATE_KEY = "colorTweakerRecordingState";
 const OFFSCREEN_RECORDER_PATH = "offscreen/recorder.html";
 const PANEL_REFLOW_DELAY_MS = 450;
+const MAX_RECORDING_WIDTH = 3840;
+const MAX_RECORDING_HEIGHT = 2160;
 const FRAME_SOURCE_ID_RE = /^frame-(\d+)-([^:]+):(.*)$/s;
 const sessions = new Map();
 let persistQueue = Promise.resolve();
@@ -311,8 +313,23 @@ async function startTabRecording(message) {
     assertRecordingNotCancelled(recordingId);
     const metrics = await chrome.debugger.sendCommand(target, "Page.getLayoutMetrics");
     const viewport = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
-    const width = Math.max(1, Math.round(viewport.clientWidth || 1280));
-    const height = Math.max(1, Math.round(viewport.clientHeight || 720));
+    const cssWidth = Math.max(1, Number(viewport.clientWidth) || 1280);
+    const cssHeight = Math.max(1, Number(viewport.clientHeight) || 720);
+    const scaleResult = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
+      expression: "window.devicePixelRatio",
+      returnByValue: true,
+    });
+    const deviceScale = Math.min(
+      2,
+      Math.max(1, Number(scaleResult?.result?.value) || 1),
+    );
+    const fitScale = Math.min(
+      deviceScale,
+      MAX_RECORDING_WIDTH / cssWidth,
+      MAX_RECORDING_HEIGHT / cssHeight,
+    );
+    const width = Math.max(1, Math.round(cssWidth * fitScale));
+    const height = Math.max(1, Math.round(cssHeight * fitScale));
     const response = await chrome.runtime.sendMessage(
       createMessage(MESSAGE_TYPES.OFFSCREEN_RECORDING_START, {
         recordingId,
@@ -329,7 +346,7 @@ async function startTabRecording(message) {
     assertRecordingNotCancelled(recordingId);
     await chrome.debugger.sendCommand(target, "Page.startScreencast", {
       format: "jpeg",
-      quality: 82,
+      quality: 95,
       maxWidth: width,
       maxHeight: height,
       everyNthFrame: 1,

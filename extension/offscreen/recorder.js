@@ -38,6 +38,13 @@ function recordingFilename(extension) {
     .replace(/[:.]/g, "-")}.${extension}`;
 }
 
+function recordingBitrate(width, height, frameRate) {
+  const pixelsPerSecond = width * height * frameRate;
+  return Math.round(
+    Math.min(30000000, Math.max(6000000, pixelsPerSecond * 0.18)),
+  );
+}
+
 function scoreFromPayload(payload) {
   let score = payload;
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
@@ -193,9 +200,16 @@ function createRecording({
   context = null,
 }) {
   const format = recordingFormat();
-  const recorder = format.mimeType
-    ? new MediaRecorder(stream, { mimeType: format.mimeType })
-    : new MediaRecorder(stream);
+  const recorderOptions = {};
+  if (format.mimeType) recorderOptions.mimeType = format.mimeType;
+  if (canvas) {
+    recorderOptions.videoBitsPerSecond = recordingBitrate(
+      canvas.width,
+      canvas.height,
+      frameRate,
+    );
+  }
+  const recorder = new MediaRecorder(stream, recorderOptions);
   const recording = {
     id,
     endpoint,

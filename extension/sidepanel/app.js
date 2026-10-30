@@ -1012,15 +1012,11 @@ async function selectInspectedColor(candidates) {
       );
       if (!matches.length) continue;
       selected = matches.sort((left, right) => {
-        const leftProperty = left.occurrences.some(
-          (occurrence) => occurrence.property === candidate.property,
-        );
-        const rightProperty = right.occurrences.some(
-          (occurrence) => occurrence.property === candidate.property,
-        );
+        const leftProperty = inspectedPropertyRank(left, candidate.property);
+        const rightProperty = inspectedPropertyRank(right, candidate.property);
         if (leftProperty !== rightProperty) return rightProperty - leftProperty;
         if ((left.type === "variable") !== (right.type === "variable")) {
-          return left.type === "variable" ? -1 : 1;
+          return left.type === "variable" ? 1 : -1;
         }
         return right.count - left.count;
       })[0];
@@ -1057,6 +1053,27 @@ async function selectInspectedColor(candidates) {
     clearInspectorUi();
     setStatus(error.message, "error");
   }
+}
+
+function inspectedPropertyRank(entry, renderedProperty) {
+  const relatedProperties = {
+    "background-color": ["background"],
+    "border-top-color": ["border", "border-color", "border-top"],
+    "border-right-color": ["border", "border-color", "border-right"],
+    "border-bottom-color": ["border", "border-color", "border-bottom"],
+    "border-left-color": ["border", "border-color", "border-left"],
+    "outline-color": ["outline"],
+    "text-decoration-color": ["text-decoration"],
+    "column-rule-color": ["column-rule"],
+  };
+  let rank = 0;
+  for (const occurrence of entry.occurrences) {
+    if (occurrence.property === renderedProperty) return 2;
+    if (relatedProperties[renderedProperty]?.includes(occurrence.property)) {
+      rank = 1;
+    }
+  }
+  return rank;
 }
 
 function normalizeSelectedFiles(records) {

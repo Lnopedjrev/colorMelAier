@@ -203,6 +203,18 @@ export function initRecordingControls({ elements, resolveTargetTab, beforeRecord
     })
     .catch(() => {});
 
+  chrome.commands
+    .getAll()
+    .then((commands) => {
+      const command = commands.find((item) => item.name === "stop-recording");
+      const shortcut = command?.shortcut || "Ctrl+Shift+Y";
+      elements.shortcut.textContent = shortcut;
+      elements.shortcut.title = command?.shortcut
+        ? `Stop recording with ${shortcut}`
+        : "Chrome did not assign the shortcut. Use the toolbar STOP badge or configure it at chrome://extensions/shortcuts.";
+    })
+    .catch(() => {});
+
   chrome.runtime
     .sendMessage(createMessage(MESSAGE_TYPES.RECORDING_GET_STATE))
     .then((response) => {

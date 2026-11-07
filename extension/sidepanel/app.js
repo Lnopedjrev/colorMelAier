@@ -104,6 +104,7 @@ const elements = {
   recordingEndpoint: document.getElementById("recording-endpoint"),
   saveRecordingSettings: document.getElementById("save-recording-settings"),
   recordingSettingsStatus: document.getElementById("recording-settings-status"),
+  recordingStopShortcut: document.getElementById("recording-stop-shortcut"),
   recordingStatus: document.getElementById("recording-status"),
   recordingScore: document.getElementById("recording-score"),
 };
@@ -1530,6 +1531,7 @@ initRecordingControls({
     endpoint: elements.recordingEndpoint,
     saveSettings: elements.saveRecordingSettings,
     settingsStatus: elements.recordingSettingsStatus,
+    shortcut: elements.recordingStopShortcut,
     status: elements.recordingStatus,
     score: elements.recordingScore,
   },

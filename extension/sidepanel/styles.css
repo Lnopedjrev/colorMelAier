@@ -340,6 +340,22 @@ button.primary:hover:not(:disabled) {
   line-height: 1.4;
 }
 
+.recording-stop-hint {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.recording-stop-hint kbd {
+  padding: 1px 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel) 82%, var(--accent));
+  color: var(--text);
+  font: inherit;
+}
+
 .recording-actions {
   display: flex;
   align-items: center;

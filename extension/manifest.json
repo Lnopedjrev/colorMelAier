@@ -27,6 +27,14 @@
   "action": {
     "default_title": "Open ColorTweaker"
   },
+  "commands": {
+    "stop-recording": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y"
+      },
+      "description": "Stop the active ColorTweaker recording"
+    }
+  },
   "side_panel": {
     "default_path": "sidepanel/index.html"
   },

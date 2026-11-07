@@ -8,8 +8,8 @@ const SESSION_STORAGE_KEY = "colorTweakerTabSessions";
 const RECORDING_STATE_KEY = "colorTweakerRecordingState";
 const OFFSCREEN_RECORDER_PATH = "offscreen/recorder.html";
 const PANEL_REFLOW_DELAY_MS = 450;
-const MAX_RECORDING_WIDTH = 3840;
-const MAX_RECORDING_HEIGHT = 2160;
+const MAX_RECORDING_WIDTH = 2560;
+const MAX_RECORDING_HEIGHT = 1440;
 const FRAME_SOURCE_ID_RE = /^frame-(\d+)-([^:]+):(.*)$/s;
 const sessions = new Map();
 let persistQueue = Promise.resolve();
@@ -56,7 +56,7 @@ async function syncRecordingAction(state) {
     chrome.action.setBadgeBackgroundColor({ color: canStop ? "#b4233c" : "#64566f" }),
     chrome.action.setTitle({
       title: canStop
-        ? "Stop ColorTweaker recording"
+        ? "Stop ColorTweaker recording (Ctrl+Shift+Y)"
         : stopping
           ? "Finishing ColorTweaker recording"
           : "Open ColorTweaker",
@@ -82,6 +82,16 @@ chrome.action.onClicked.addListener((tab) => {
   chrome.sidePanel
     .open({ windowId: tab.windowId })
     .catch((error) => console.error("ColorTweaker action failed", error));
+});
+
+chrome.commands.onCommand.addListener((command) => {
+  if (command !== "stop-recording") return;
+  recordingStateReady
+    .then(() => {
+      if (recordingCanStop()) return stopTabRecording();
+      return null;
+    })
+    .catch((error) => console.error("ColorTweaker recording stop failed", error));
 });
 
 function publicRecordingState() {
@@ -155,6 +165,43 @@ async function closePanelBeforeRecording(tabId) {
   await delay(PANEL_REFLOW_DELAY_MS);
 }
 
+async function installPageRecordingShortcut(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        globalThis.__ctRemoveRecordingShortcut?.();
+        let timer = null;
+        const remove = () => {
+          document.removeEventListener("keydown", handleKeyDown, true);
+          clearTimeout(timer);
+          if (globalThis.__ctRemoveRecordingShortcut === remove) {
+            delete globalThis.__ctRemoveRecordingShortcut;
+          }
+        };
+        const handleKeyDown = (event) => {
+          if (
+            event.ctrlKey &&
+            event.shiftKey &&
+            !event.altKey &&
+            event.code === "KeyY"
+          ) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            chrome.runtime.sendMessage({ type: "ct:recording-stop" }).catch(() => {});
+            remove();
+          }
+        };
+        document.addEventListener("keydown", handleKeyDown, true);
+        timer = setTimeout(remove, 10000);
+        globalThis.__ctRemoveRecordingShortcut = remove;
+      },
+    });
+  } catch {
+    // Chrome's registered command and toolbar STOP action remain available.
+  }
+}
+
 async function ensureOffscreenRecorder() {
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_RECORDER_PATH);
   const contexts = await chrome.runtime.getContexts({
@@ -214,6 +261,33 @@ async function failDebuggerCapture(capture, error) {
   });
 }
 
+async function forwardLatestScreencastFrame(capture) {
+  if (capture.forwardingFrame) return;
+  capture.forwardingFrame = true;
+  try {
+    while (debuggerCapture === capture && capture.pendingFrame) {
+      const data = capture.pendingFrame;
+      capture.pendingFrame = null;
+      const response = await chrome.runtime.sendMessage(
+        createMessage(MESSAGE_TYPES.OFFSCREEN_SCREENCAST_FRAME, {
+          recordingId: capture.recordingId,
+          data,
+        }),
+      );
+      if (!response?.ok) {
+        throw new Error(response?.error || "The screencast frame was rejected.");
+      }
+    }
+  } catch (error) {
+    await failDebuggerCapture(capture, error);
+  } finally {
+    capture.forwardingFrame = false;
+    if (debuggerCapture === capture && capture.pendingFrame) {
+      void forwardLatestScreencastFrame(capture);
+    }
+  }
+}
+
 chrome.debugger.onEvent.addListener((source, method, parameters) => {
   const capture = debuggerCapture;
   if (
@@ -223,28 +297,13 @@ chrome.debugger.onEvent.addListener((source, method, parameters) => {
   ) {
     return;
   }
-  capture.frameQueue = capture.frameQueue
-    .then(async () => {
-      if (debuggerCapture !== capture) return;
-      try {
-        const response = await chrome.runtime.sendMessage(
-          createMessage(MESSAGE_TYPES.OFFSCREEN_SCREENCAST_FRAME, {
-            recordingId: capture.recordingId,
-            data: parameters.data,
-          }),
-        );
-        if (!response?.ok) {
-          throw new Error(response?.error || "The screencast frame was rejected.");
-        }
-      } finally {
-        await chrome.debugger
-          .sendCommand(capture.target, "Page.screencastFrameAck", {
-            sessionId: parameters.sessionId,
-          })
-          .catch(() => {});
-      }
+  chrome.debugger
+    .sendCommand(capture.target, "Page.screencastFrameAck", {
+      sessionId: parameters.sessionId,
     })
-    .catch((error) => failDebuggerCapture(capture, error));
+    .catch(() => {});
+  capture.pendingFrame = parameters.data;
+  void forwardLatestScreencastFrame(capture);
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -297,7 +356,8 @@ async function startTabRecording(message) {
       recordingId,
       tabId: message.tabId,
       target,
-      frameQueue: Promise.resolve(),
+      pendingFrame: null,
+      forwardingFrame: false,
       startTimeout: null,
     };
     debuggerCapture = capture;
@@ -309,6 +369,7 @@ async function startTabRecording(message) {
     }, 5000);
     assertRecordingNotCancelled(recordingId);
     await chrome.debugger.sendCommand(target, "Page.enable");
+    await installPageRecordingShortcut(message.tabId);
     await closePanelBeforeRecording(message.tabId);
     assertRecordingNotCancelled(recordingId);
     const metrics = await chrome.debugger.sendCommand(target, "Page.getLayoutMetrics");
@@ -320,7 +381,7 @@ async function startTabRecording(message) {
       returnByValue: true,
     });
     const deviceScale = Math.min(
-      2,
+      1.5,
       Math.max(1, Number(scaleResult?.result?.value) || 1),
     );
     const fitScale = Math.min(
@@ -346,7 +407,7 @@ async function startTabRecording(message) {
     assertRecordingNotCancelled(recordingId);
     await chrome.debugger.sendCommand(target, "Page.startScreencast", {
       format: "jpeg",
-      quality: 95,
+      quality: 92,
       maxWidth: width,
       maxHeight: height,
       everyNthFrame: 1,

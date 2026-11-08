@@ -484,7 +484,7 @@ async function handleRecordingMessage(message, sender) {
   if (message.type === MESSAGE_TYPES.OFFSCREEN_RECORDING_CAPTURED) {
     cancelledRecordingIds.delete(message.recordingId);
     await stopDebuggerCapture(message.recordingId);
-    const filename = String(message.filename || "color-tweaker-recording.webm")
+    const filename = String(message.filename || "color-tweaker-recording.mp4")
       .replace(/[\\/:*?"<>|]+/g, "-")
       .replace(/^\.+/, "");
     const downloadId = await chrome.downloads.download({

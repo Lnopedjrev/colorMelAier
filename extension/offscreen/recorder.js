@@ -16,20 +16,161 @@ function delay(milliseconds) {
 
 function recordingFormat() {
   const formats = [
-    { mimeType: "video/webm;codecs=vp9", extension: "webm" },
-    { mimeType: "video/webm;codecs=vp8", extension: "webm" },
-    { mimeType: "video/webm", extension: "webm" },
     { mimeType: "video/mp4;codecs=avc1.42E01E", extension: "mp4" },
     { mimeType: "video/mp4;codecs=avc1", extension: "mp4" },
     { mimeType: "video/mp4", extension: "mp4" },
   ];
-  if (typeof MediaRecorder.isTypeSupported !== "function") {
-    return { mimeType: "", extension: "webm" };
-  }
-  return (
-    formats.find(({ mimeType }) => MediaRecorder.isTypeSupported(mimeType)) ||
-    { mimeType: "", extension: "webm" }
+  const format = formats.find(({ mimeType }) =>
+    MediaRecorder.isTypeSupported?.(mimeType),
   );
+  if (!format) {
+    throw new Error("This Chrome version cannot encode MP4 recordings.");
+  }
+  return format;
+}
+
+function mp4BoxType(bytes, offset) {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3],
+  );
+}
+
+function mp4Boxes(bytes, start = 0, end = bytes.length) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const boxes = [];
+  let offset = start;
+  while (offset + 8 <= end) {
+    let size = view.getUint32(offset, false);
+    const type = mp4BoxType(bytes, offset + 4);
+    let headerSize = 8;
+    if (size === 1) {
+      if (offset + 16 > end) break;
+      const extendedSize = view.getBigUint64(offset + 8, false);
+      if (extendedSize > BigInt(Number.MAX_SAFE_INTEGER)) break;
+      size = Number(extendedSize);
+      headerSize = 16;
+    } else if (size === 0) {
+      size = end - offset;
+    }
+    if (size < headerSize || offset + size > end) break;
+    boxes.push({
+      type,
+      start: offset,
+      dataStart: offset + headerSize,
+      end: offset + size,
+    });
+    offset += size;
+  }
+  return boxes;
+}
+
+function mp4TimedHeader(bytes, box) {
+  if (!box || box.dataStart + 20 > box.end) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = bytes[box.dataStart];
+  const timescaleOffset = box.dataStart + (version === 1 ? 20 : 12);
+  const durationOffset = box.dataStart + (version === 1 ? 24 : 16);
+  const durationSize = version === 1 ? 8 : 4;
+  if (durationOffset + durationSize > box.end) return null;
+  const timescale = view.getUint32(timescaleOffset, false);
+  return timescale ? { timescale, durationOffset, durationSize } : null;
+}
+
+function writeMp4Duration(bytes, offset, size, value) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const duration = Math.max(1, Math.round(value));
+  if (size === 8) {
+    view.setBigUint64(offset, BigInt(duration), false);
+  } else {
+    view.setUint32(offset, Math.min(0xffffffff, duration), false);
+  }
+}
+
+function patchTimedHeader(bytes, box, durationMs) {
+  const header = mp4TimedHeader(bytes, box);
+  if (!header) return null;
+  writeMp4Duration(
+    bytes,
+    header.durationOffset,
+    header.durationSize,
+    durationMs * header.timescale / 1000,
+  );
+  return header.timescale;
+}
+
+function patchTrackHeader(bytes, box, movieTimescale, durationMs) {
+  if (!box || !movieTimescale) return;
+  const version = bytes[box.dataStart];
+  const durationOffset = box.dataStart + (version === 1 ? 28 : 20);
+  const durationSize = version === 1 ? 8 : 4;
+  if (durationOffset + durationSize > box.end) return;
+  writeMp4Duration(
+    bytes,
+    durationOffset,
+    durationSize,
+    durationMs * movieTimescale / 1000,
+  );
+}
+
+function patchMovieExtendsHeader(bytes, box, movieTimescale, durationMs) {
+  if (!box || !movieTimescale) return;
+  const version = bytes[box.dataStart];
+  const durationOffset = box.dataStart + 4;
+  const durationSize = version === 1 ? 8 : 4;
+  if (durationOffset + durationSize > box.end) return;
+  writeMp4Duration(
+    bytes,
+    durationOffset,
+    durationSize,
+    durationMs * movieTimescale / 1000,
+  );
+}
+
+async function withMp4Duration(blob, durationMs) {
+  if (!blob.type.includes("mp4")) return blob;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const movie = mp4Boxes(bytes).find((box) => box.type === "moov");
+  if (!movie) return blob;
+  const movieChildren = mp4Boxes(bytes, movie.dataStart, movie.end);
+  const movieTimescale = patchTimedHeader(
+    bytes,
+    movieChildren.find((box) => box.type === "mvhd"),
+    durationMs,
+  );
+  for (const track of movieChildren.filter((box) => box.type === "trak")) {
+    const trackChildren = mp4Boxes(bytes, track.dataStart, track.end);
+    patchTrackHeader(
+      bytes,
+      trackChildren.find((box) => box.type === "tkhd"),
+      movieTimescale,
+      durationMs,
+    );
+    const media = trackChildren.find((box) => box.type === "mdia");
+    if (media) {
+      patchTimedHeader(
+        bytes,
+        mp4Boxes(bytes, media.dataStart, media.end).find(
+          (box) => box.type === "mdhd",
+        ),
+        durationMs,
+      );
+    }
+  }
+  const movieExtends = movieChildren.find((box) => box.type === "mvex");
+  if (movieExtends) {
+    patchMovieExtendsHeader(
+      bytes,
+      mp4Boxes(bytes, movieExtends.dataStart, movieExtends.end).find(
+        (box) => box.type === "mehd",
+      ),
+      movieTimescale,
+      durationMs,
+    );
+  }
+  return new Blob([bytes], { type: blob.type });
 }
 
 function recordingFilename(extension) {
@@ -121,6 +262,7 @@ function stopActiveRecording() {
   clearInterval(recording.frameTimer);
   recording.frameTimer = null;
   if (recording.recorder.state !== "inactive") {
+    recording.stoppedAt ??= performance.now();
     if (recording.recorder.state === "recording") {
       recording.recorder.requestData();
     }
@@ -142,10 +284,14 @@ async function finishRecording(recording) {
     if (!recording.chunks.length) {
       throw new Error("The recorder did not produce any video data.");
     }
-    const mimeType =
-      recording.recorder.mimeType || recording.format.mimeType || "video/webm";
-    const extension = mimeType.includes("mp4") ? "mp4" : recording.format.extension;
-    const blob = new Blob(recording.chunks, { type: mimeType });
+    const mimeType = recording.recorder.mimeType || recording.format.mimeType;
+    const durationMs = Math.max(
+      1,
+      (recording.stoppedAt || performance.now()) - recording.startedAt,
+    );
+    const rawBlob = new Blob(recording.chunks, { type: mimeType });
+    const blob = await withMp4Duration(rawBlob, durationMs);
+    const extension = recording.format.extension;
     const filename = recordingFilename(extension);
     const objectUrl = URL.createObjectURL(blob);
     setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);

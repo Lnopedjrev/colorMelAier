@@ -12,6 +12,8 @@ export const MESSAGE_TYPES = Object.freeze({
   INSPECT_START: "ct:inspect-start",
   INSPECT_STOP: "ct:inspect-stop",
   INSPECT_RESULT: "ct:inspect-result",
+  COLOR_HIGHLIGHT_SET: "ct:color-highlight-set",
+  COLOR_HIGHLIGHT_CLEAR: "ct:color-highlight-clear",
   RECORDING_START: "ct:recording-start",
   RECORDING_STOP: "ct:recording-stop",
   RECORDING_GET_STATE: "ct:recording-get-state",

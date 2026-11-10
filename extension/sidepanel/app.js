@@ -23,6 +23,7 @@ const SANDBOX_TYPES = Object.freeze({
   APPLY: "ct:build-apply-updates",
   INSPECT: "ct:build-inspector",
   INSPECT_RESULT: "ct:build-inspect-result",
+  HIGHLIGHT: "ct:build-color-highlight",
 });
 
 const colorAdapter = createBrowserColorAdapter(document);
@@ -32,11 +33,13 @@ const selectedSourceIds = new Map();
 const colorRows = new Map();
 const panelAnimations = new WeakMap();
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const COLOR_HIGHLIGHT_SETTING = "colorHighlightEnabled";
 let autoScrollFrame = null;
 let activeMode = "tab";
 let activeTab = null;
 let activeSession = null;
 let inspectorMode = "off";
+let colorHighlightKey = null;
 let renderSequence = 0;
 let applyTimer = null;
 let buildPreviewSessionId = crypto.randomUUID();
@@ -83,6 +86,7 @@ const elements = {
   remoteFailureList: document.getElementById("remote-failure-list"),
   scanSummary: document.getElementById("scan-summary"),
   colorsPanel: document.getElementById("colors-panel"),
+  colorHighlightEnabled: document.getElementById("color-highlight-enabled"),
   sourcesPanel: document.getElementById("sources-panel"),
   sourceCount: document.getElementById("source-count"),
   colorCount: document.getElementById("color-count"),
@@ -540,6 +544,41 @@ function stopInspectorForTab(tabId) {
   clearInspectorUi();
 }
 
+function clearColorHighlight() {
+  if (!colorHighlightKey) return;
+  colorHighlightKey = null;
+  if (activeMode === "build") {
+    if (previewReady) {
+      postToBuildPreview(SANDBOX_TYPES.HIGHLIGHT, { color: null });
+    }
+  } else if (Number.isInteger(activeTab?.id)) {
+    request(MESSAGE_TYPES.COLOR_HIGHLIGHT_CLEAR, {
+      tabId: activeTab.id,
+    }).catch(() => {});
+  }
+}
+
+function showColorHighlight(store, entry, force = false) {
+  if (!elements.colorHighlightEnabled.checked) return;
+  if (!storeIsEditable(store)) return;
+  const color = effectiveCanonical(entry, store.state);
+  if (!color) return;
+  const properties = Array.from(
+    new Set(entry.occurrences.map((occurrence) => occurrence.property)),
+  );
+  const nextKey = `${storeKey(store)}:${entry.id}:${color}`;
+  if (!force && nextKey === colorHighlightKey) return;
+  colorHighlightKey = nextKey;
+  if (store.scope === "build") {
+    postToBuildPreview(SANDBOX_TYPES.HIGHLIGHT, { color, properties });
+  } else {
+    request(MESSAGE_TYPES.COLOR_HIGHLIGHT_SET, {
+      color,
+      properties,
+    }).catch((error) => setTabStatus(error.message, "error"));
+  }
+}
+
 function originPatterns(snapshot) {
   const patterns = new Set();
   const protectedResources = [
@@ -612,6 +651,7 @@ async function resetEntry(store, entryId) {
 }
 
 function renderColors(store) {
+  clearColorHighlight();
   const { state } = store;
   const editable = storeIsEditable(store);
   colorRows.clear();
@@ -660,6 +700,7 @@ function renderColors(store) {
       reset.disabled = false;
       persistStoreEdits(store).catch(() => {});
       scheduleApply(store);
+      showColorHighlight(store, entry);
     });
     reset.addEventListener("click", () => {
       resetEntry(store, entry.id).catch((error) => {
@@ -689,8 +730,21 @@ function renderColors(store) {
       reset.disabled = false;
       persistStoreEdits(store).catch(() => {});
       scheduleApply(store);
+      showColorHighlight(store, entry);
     });
     alpha.append(alphaLabel, alphaInput, alphaOutput);
+
+    const beginHighlight = () => showColorHighlight(store, entry);
+    const restartHighlight = () => showColorHighlight(store, entry, true);
+    colorInput.addEventListener("focus", beginHighlight);
+    colorInput.addEventListener("pointerdown", restartHighlight);
+    alphaInput.addEventListener("focus", beginHighlight);
+    alphaInput.addEventListener("pointerdown", restartHighlight);
+    row.addEventListener("focusout", () => {
+      setTimeout(() => {
+        if (!row.contains(document.activeElement)) clearColorHighlight();
+      }, 0);
+    });
 
     row.append(colorInput, copy, reset, alpha);
     elements.colorList.append(row);
@@ -762,6 +816,7 @@ function renderSources(store) {
 }
 
 function clearEditor(message) {
+  clearColorHighlight();
   colorRows.clear();
   elements.sourceList.replaceChildren();
   elements.sourceSelect.replaceChildren();
@@ -870,6 +925,7 @@ async function renderSession(session, tab = null) {
     incomingTabId &&
     activeTab.id !== incomingTabId
   ) {
+    clearColorHighlight();
     stopInspectorForTab(activeTab.id);
   }
   if (tab) activeTab = tab;
@@ -959,6 +1015,7 @@ async function loadActiveSession() {
 
 async function setMode(mode) {
   if (mode === activeMode) return;
+  clearColorHighlight();
   stopCurrentInspector();
   activeMode = mode;
   elements.modeTab.classList.toggle("active", mode === "tab");
@@ -975,6 +1032,7 @@ async function toggleInspector(mode) {
   const store = await activeStore();
   if (!storeIsEditable(store)) return;
   try {
+    clearColorHighlight();
     const nextMode = inspectorMode === mode ? "off" : mode;
     if (activeMode === "build") {
       postToBuildPreview(SANDBOX_TYPES.INSPECT, { mode: nextMode });
@@ -1283,6 +1341,7 @@ elements.refresh.addEventListener("click", async () => {
 
 elements.detach.addEventListener("click", async () => {
   setTabBusy(true);
+  clearColorHighlight();
   stopInspectorForTab(activeTab?.id);
   try {
     await request(MESSAGE_TYPES.DETACH_REQUEST);
@@ -1300,6 +1359,26 @@ elements.detach.addEventListener("click", async () => {
 
 elements.inspect.addEventListener("click", () => toggleInspector("inspect"));
 elements.frozenInspect.addEventListener("click", () => toggleInspector("frozen"));
+elements.colorHighlightEnabled.closest("label").addEventListener("click", (event) => {
+  event.stopPropagation();
+});
+elements.colorHighlightEnabled.addEventListener("change", () => {
+  if (
+    elements.colorHighlightEnabled.checked &&
+    !window.confirm(
+      "Color highlighting is experimental. It may select incorrect elements or slow down complex pages. Enable it anyway?",
+    )
+  ) {
+    elements.colorHighlightEnabled.checked = false;
+  }
+  if (!elements.colorHighlightEnabled.checked) clearColorHighlight();
+  else setStatus("Experimental color highlighting enabled.", "warning");
+  chrome.storage.sync
+    .set({
+      [COLOR_HIGHLIGHT_SETTING]: elements.colorHighlightEnabled.checked,
+    })
+    .catch(() => {});
+});
 
 elements.reset.addEventListener("click", async () => {
   const store = await activeStore();
@@ -1535,7 +1614,10 @@ initRecordingControls({
     status: elements.recordingStatus,
     score: elements.recordingScore,
   },
-  beforeRecording: stopCurrentInspector,
+  beforeRecording: () => {
+    clearColorHighlight();
+    stopCurrentInspector();
+  },
   resolveTargetTab: async () => {
     if (activeMode === "build") {
       if (!buildLoaded) throw new Error("Load a build before recording its preview.");
@@ -1560,3 +1642,12 @@ updateInspectorButtons();
 renderBuildState();
 recoverBuildPreview().catch(() => {});
 loadActiveSession();
+window.addEventListener("pagehide", clearColorHighlight);
+chrome.storage.sync
+  .get({ [COLOR_HIGHLIGHT_SETTING]: false })
+  .then((settings) => {
+    elements.colorHighlightEnabled.checked =
+      settings[COLOR_HIGHLIGHT_SETTING] === true;
+    if (!elements.colorHighlightEnabled.checked) clearColorHighlight();
+  })
+  .catch(() => {});

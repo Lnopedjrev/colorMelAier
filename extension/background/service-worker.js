@@ -1130,7 +1130,7 @@ async function applyUpdatesToFrames(tab, session, updates) {
   return session.snapshot;
 }
 
-async function setInspectorInFrames(tabId, session, message) {
+async function sendToSessionFrames(tabId, session, message) {
   const frameIds = session.frameSnapshots?.size
     ? Array.from(session.frameSnapshots.keys())
     : [0];
@@ -1143,7 +1143,7 @@ async function setInspectorInFrames(tabId, session, message) {
   const topFrameResult = results[topFrameIndex >= 0 ? topFrameIndex : 0];
   if (topFrameResult?.status === "rejected") throw topFrameResult.reason;
   if (topFrameResult?.value && !topFrameResult.value.ok) {
-    throw new Error(topFrameResult.value.error || "Inspector update failed.");
+    throw new Error(topFrameResult.value.error || "Page update failed.");
   }
 }
 
@@ -1202,7 +1202,21 @@ async function handlePanelMessage(message, sender) {
         : await activeTab();
     const session = sessions.get(tab.id);
     if (!session?.connected) throw new Error("This tab is not connected.");
-    await setInspectorInFrames(tab.id, session, message);
+    await sendToSessionFrames(tab.id, session, message);
+    return { ok: true };
+  }
+  if (
+    message.type === MESSAGE_TYPES.COLOR_HIGHLIGHT_SET ||
+    message.type === MESSAGE_TYPES.COLOR_HIGHLIGHT_CLEAR
+  ) {
+    const tab =
+      message.type === MESSAGE_TYPES.COLOR_HIGHLIGHT_CLEAR &&
+      Number.isInteger(message.tabId)
+        ? await chrome.tabs.get(message.tabId)
+        : await activeTab();
+    const session = sessions.get(tab.id);
+    if (!session?.connected) throw new Error("This tab is not connected.");
+    await sendToSessionFrames(tab.id, session, message);
     return { ok: true };
   }
   if (message.type === MESSAGE_TYPES.DETACH_REQUEST) {

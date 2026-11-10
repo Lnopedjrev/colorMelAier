@@ -20,6 +20,8 @@
     INSPECT_START: "ct:inspect-start",
     INSPECT_STOP: "ct:inspect-stop",
     INSPECT_RESULT: "ct:inspect-result",
+    COLOR_HIGHLIGHT_SET: "ct:color-highlight-set",
+    COLOR_HIGHLIGHT_CLEAR: "ct:color-highlight-clear",
   };
   const INSPECTED_COLOR_PROPERTIES = [
     "color",
@@ -35,6 +37,13 @@
     "fill",
     "stroke",
   ];
+  const COMPLEX_COLOR_PROPERTIES = [
+    "background-image",
+    "box-shadow",
+    "text-shadow",
+    "filter",
+  ];
+  const MAX_COLOR_HIGHLIGHTS = 180;
   const PAGE_HOOK_START_EVENT = "ct:page-hooks-start";
   const PAGE_HOOK_STOP_EVENT = "ct:page-hooks-stop";
   const PAGE_SOURCES_CHANGED_EVENT = "ct:page-sources-changed";
@@ -54,6 +63,11 @@
   let inspectorMode = "off";
   let inspectorStyle = null;
   let frozenOverlay = null;
+  let colorHighlight = null;
+  let colorHighlightLayer = null;
+  let colorHighlightTimer = null;
+  let colorHighlightExpiry = null;
+  let colorCanvasContext = null;
 
   function sendRuntimeMessage(message) {
     try {
@@ -422,6 +436,7 @@
 
   function queueMutations(mutations) {
     if (applyingUpdates) return;
+    if (colorHighlight) scheduleColorHighlight(100);
     for (const mutation of mutations) {
       if (
         mutation.target?.nodeType === Node.ELEMENT_NODE &&
@@ -618,6 +633,7 @@
     } finally {
       applyingUpdates = false;
       installObserver(observedRoots);
+      if (colorHighlight) scheduleColorHighlight(0);
     }
     return snapshot();
   }
@@ -637,6 +653,246 @@
       record.baseText = source.text;
     }
     return snapshot();
+  }
+
+  function canonicalColor(value) {
+    const color = String(value || "").trim();
+    if (!color || color === "none" || color === "transparent") return null;
+    colorCanvasContext ||= document
+      .createElement("canvas")
+      .getContext("2d", { willReadFrequently: true });
+    if (!colorCanvasContext) return null;
+    colorCanvasContext.fillStyle = "#010203";
+    colorCanvasContext.fillStyle = color;
+    const first = colorCanvasContext.fillStyle;
+    colorCanvasContext.fillStyle = "#040506";
+    colorCanvasContext.fillStyle = color;
+    if (first !== colorCanvasContext.fillStyle) return null;
+    colorCanvasContext.clearRect(0, 0, 1, 1);
+    colorCanvasContext.fillStyle = first;
+    colorCanvasContext.fillRect(0, 0, 1, 1);
+    const [red, green, blue, alpha] = colorCanvasContext.getImageData(0, 0, 1, 1).data;
+    if (alpha === 0) {
+      const transparent = first.match(
+        /rgba?\(\s*(\d+)\D+(\d+)\D+(\d+)\D+0(?:\.0+)?\s*\)/,
+      );
+      return transparent
+        ? `rgba(${transparent[1]}, ${transparent[2]}, ${transparent[3]}, 0)`
+        : null;
+    }
+    if (alpha < 255) {
+      return `rgba(${red}, ${green}, ${blue}, ${Math.round(alpha / 255 * 1000) / 1000})`;
+    }
+    return `#${[red, green, blue]
+      .map((channel) => channel.toString(16).padStart(2, "0"))
+      .join("")}`;
+  }
+
+  function closingColorParenthesis(text, openIndex) {
+    let depth = 0;
+    for (let index = openIndex; index < text.length; index++) {
+      if (text[index] === "(") depth++;
+      else if (text[index] === ")" && --depth === 0) return index;
+    }
+    return -1;
+  }
+
+  function valueContainsColor(value, target) {
+    if (canonicalColor(value) === target) return true;
+    const tokenPattern = /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/gi;
+    let match;
+    while ((match = tokenPattern.exec(value))) {
+      let candidate = match[0];
+      if (!candidate.startsWith("#")) {
+        const open = value.indexOf("(", match.index);
+        const close = closingColorParenthesis(value, open);
+        if (close < 0) continue;
+        candidate = value.substring(match.index, close + 1);
+        tokenPattern.lastIndex = close + 1;
+      }
+      if (canonicalColor(candidate) === target) return true;
+    }
+    return false;
+  }
+
+  function computedPropertiesForHighlight(sourceProperties) {
+    const all = [...INSPECTED_COLOR_PROPERTIES, ...COMPLEX_COLOR_PROPERTIES];
+    if (
+      !sourceProperties?.length ||
+      sourceProperties.some((property) => String(property).startsWith("--"))
+    ) {
+      return all;
+    }
+    const properties = new Set();
+    const addBorders = () => {
+      for (const side of ["top", "right", "bottom", "left"]) {
+        properties.add(`border-${side}-color`);
+      }
+    };
+    for (const rawProperty of sourceProperties) {
+      const property = String(rawProperty).toLowerCase();
+      if (property === "background") {
+        properties.add("background-color");
+        properties.add("background-image");
+      } else if (property === "border" || property === "border-color") {
+        addBorders();
+      } else if (/^border-(top|right|bottom|left)$/.test(property)) {
+        properties.add(`${property}-color`);
+      } else if (property === "outline") {
+        properties.add("outline-color");
+      } else if (property === "text-decoration") {
+        properties.add("text-decoration-color");
+      } else if (property === "column-rule") {
+        properties.add("column-rule-color");
+      } else {
+        properties.add(property);
+      }
+    }
+    return properties.size ? Array.from(properties) : all;
+  }
+
+  function elementHasOwnText(element) {
+    if (element.matches("input, textarea, button, select, option")) return true;
+    return Array.from(element.childNodes).some(
+      (node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim(),
+    );
+  }
+
+  function visibleHighlightRect(element, computed, rect) {
+    if (
+      computed.display === "none" ||
+      computed.visibility === "hidden" ||
+      Number(computed.opacity) === 0
+    ) {
+      return null;
+    }
+    const left = Math.max(0, rect.left);
+    const top = Math.max(0, rect.top);
+    const right = Math.min(window.innerWidth, rect.right);
+    const bottom = Math.min(window.innerHeight, rect.bottom);
+    if (right - left < 1 || bottom - top < 1) return null;
+    return { left, top, width: right - left, height: bottom - top };
+  }
+
+  function collectHighlightElements(root, output) {
+    for (const element of root.querySelectorAll("*")) {
+      if (element.dataset?.ctManaged === "true") continue;
+      output.push(element);
+      if (element.shadowRoot) collectHighlightElements(element.shadowRoot, output);
+    }
+  }
+
+  function renderColorHighlight() {
+    clearTimeout(colorHighlightTimer);
+    colorHighlightTimer = null;
+    colorHighlightLayer?.remove();
+    colorHighlightLayer = null;
+    if (!colorHighlight || !document.documentElement) return;
+
+    const elements = [];
+    collectHighlightElements(document, elements);
+    const rectangles = [];
+    const seenRectangles = new Set();
+    for (const element of elements) {
+      const rawRect = element.getBoundingClientRect();
+      if (
+        rawRect.width < 1 ||
+        rawRect.height < 1 ||
+        rawRect.right < 0 ||
+        rawRect.bottom < 0 ||
+        rawRect.left > window.innerWidth ||
+        rawRect.top > window.innerHeight
+      ) {
+        continue;
+      }
+      const computed = getComputedStyle(element);
+      const rect = visibleHighlightRect(element, computed, rawRect);
+      if (!rect) continue;
+      let matches = false;
+      for (const property of colorHighlight.properties) {
+        if (property === "color" && !elementHasOwnText(element)) continue;
+        const value = computed.getPropertyValue(property).trim();
+        if (value && valueContainsColor(value, colorHighlight.color)) {
+          matches = true;
+          break;
+        }
+      }
+      if (!matches) continue;
+      const key = [rect.left, rect.top, rect.width, rect.height]
+        .map((value) => Math.round(value))
+        .join(":");
+      if (seenRectangles.has(key)) continue;
+      seenRectangles.add(key);
+      rectangles.push(rect);
+      if (rectangles.length >= MAX_COLOR_HIGHLIGHTS) break;
+    }
+
+    if (!rectangles.length) return;
+
+    const layer = document.createElement("div");
+    layer.dataset.ctManaged = "true";
+    layer.setAttribute("aria-hidden", "true");
+    layer.style.cssText = [
+      "position:fixed",
+      "inset:0",
+      "z-index:2147483646",
+      "pointer-events:none",
+      "overflow:hidden",
+      "contain:strict",
+    ].join(";");
+    const fragment = document.createDocumentFragment();
+    for (const rect of rectangles) {
+      const marker = document.createElement("div");
+      marker.style.cssText = [
+        "position:absolute",
+        `left:${rect.left}px`,
+        `top:${rect.top}px`,
+        `width:${rect.width}px`,
+        `height:${rect.height}px`,
+        "box-sizing:border-box",
+        "border:2px solid #b7ff68",
+        "border-radius:3px",
+        "background:rgba(183,255,104,.13)",
+        "box-shadow:0 0 0 1px rgba(26,18,39,.7),0 0 12px rgba(183,255,104,.55)",
+      ].join(";");
+      fragment.appendChild(marker);
+    }
+    layer.appendChild(fragment);
+    document.documentElement.appendChild(layer);
+    colorHighlightLayer = layer;
+  }
+
+  function scheduleColorHighlight(delay = 40) {
+    if (!colorHighlight) return;
+    clearTimeout(colorHighlightTimer);
+    const wait = typeof delay === "number" ? delay : 40;
+    colorHighlightTimer = setTimeout(renderColorHighlight, wait);
+  }
+
+  function clearColorHighlight() {
+    clearTimeout(colorHighlightTimer);
+    clearTimeout(colorHighlightExpiry);
+    colorHighlightTimer = null;
+    colorHighlightExpiry = null;
+    colorHighlight = null;
+    colorHighlightLayer?.remove();
+    colorHighlightLayer = null;
+    window.removeEventListener("scroll", scheduleColorHighlight, true);
+    window.removeEventListener("resize", scheduleColorHighlight);
+  }
+
+  function setColorHighlight(message) {
+    clearColorHighlight();
+    const color = canonicalColor(message.color);
+    if (!color) return;
+    colorHighlight = {
+      color,
+      properties: computedPropertiesForHighlight(message.properties),
+    };
+    window.addEventListener("scroll", scheduleColorHighlight, true);
+    window.addEventListener("resize", scheduleColorHighlight);
+    colorHighlightExpiry = setTimeout(clearColorHighlight, 60000);
+    renderColorHighlight();
   }
 
   function pointHitsText(element, clientX, clientY) {
@@ -882,6 +1138,7 @@
     );
     document.dispatchEvent(new Event(PAGE_HOOK_STOP_EVENT));
     clearInspector();
+    clearColorHighlight();
     applyingUpdates = true;
     try {
       for (const record of records.values()) {
@@ -917,6 +1174,12 @@
         sendResponse({ ok: true });
       } else if (message?.type === TYPES.INSPECT_STOP) {
         clearInspector();
+        sendResponse({ ok: true });
+      } else if (message?.type === TYPES.COLOR_HIGHLIGHT_SET) {
+        setColorHighlight(message);
+        sendResponse({ ok: true });
+      } else if (message?.type === TYPES.COLOR_HIGHLIGHT_CLEAR) {
+        clearColorHighlight();
         sendResponse({ ok: true });
       } else if (message?.type === TYPES.DETACH_REQUEST) {
         sendResponse({ ok: true });

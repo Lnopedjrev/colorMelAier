@@ -622,6 +622,15 @@ button.primary:hover:not(:disabled) {
   cursor: pointer;
 }
 
+.highlight-option::after {
+  right: auto;
+  bottom: auto;
+  top: calc(100% + 8px);
+  left: -48px;
+  width: min(220px, calc(100vw - 24px));
+  max-width: none;
+}
+
 .collapsible-panel[data-expanded="true"] > .section-summary::before,
 .collapsible-panel:not([data-expanded])[open] > .section-summary::before {
   transform: rotate(90deg);
@@ -710,7 +719,7 @@ button.primary:hover:not(:disabled) {
 
 .color-row {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) auto;
+  grid-template-columns: 34px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 10px;
   margin-inline: -8px;
@@ -799,6 +808,83 @@ button.primary:hover:not(:disabled) {
   background: transparent;
   color: var(--muted);
   font-size: 12px;
+}
+
+.color-usage-button {
+  width: 28px;
+  height: 28px;
+  border-color: transparent;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+}
+
+.color-usage-button[aria-expanded="true"] {
+  border-color: #45503f;
+  background: #293326;
+  color: var(--green-light);
+}
+
+.color-usage-popup {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 4px;
+  min-width: 0;
+  border: 1px solid #3c3543;
+  border-radius: 8px;
+  padding: 9px;
+  background: #17121e;
+  box-shadow: 0 8px 20px rgb(8 5 12 / 28%);
+}
+
+.color-usage-popup > strong {
+  color: var(--green-light);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.color-usage-note {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.color-usage-list {
+  display: grid;
+  max-height: 190px;
+  margin-top: 4px;
+  overflow: auto;
+  scrollbar-color: #4f4557 transparent;
+}
+
+.color-usage-item {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  border-top: 1px solid var(--line-soft);
+  padding: 6px 0;
+}
+
+.color-usage-item code,
+.color-usage-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.color-usage-item code {
+  color: #e4dce8;
+  font-size: 11px;
+}
+
+.color-usage-item span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.color-usage-item .color-usage-source {
+  color: #c9bdcf;
 }
 
 .alpha-control {

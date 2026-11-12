@@ -40,6 +40,7 @@ let activeTab = null;
 let activeSession = null;
 let inspectorMode = "off";
 let colorHighlightKey = null;
+let openColorUsagePopup = null;
 let renderSequence = 0;
 let applyTimer = null;
 let buildPreviewSessionId = crypto.randomUUID();
@@ -650,8 +651,224 @@ async function resetEntry(store, entryId) {
   scheduleApply(store);
 }
 
+function cssRuleContextAt(text, offset) {
+  const stack = [];
+  let segmentStart = 0;
+  let quote = null;
+  let inComment = false;
+  let escaped = false;
+  const limit = Math.min(Math.max(0, offset), text.length);
+
+  for (let index = 0; index < limit; index++) {
+    const character = text[index];
+    const next = text[index + 1];
+    if (inComment) {
+      if (character === "*" && next === "/") {
+        inComment = false;
+        index++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === quote) quote = null;
+      continue;
+    }
+    if (character === "/" && next === "*") {
+      inComment = true;
+      index++;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === "{") {
+      stack.push(text.substring(segmentStart, index).trim());
+      segmentStart = index + 1;
+    } else if (character === "}") {
+      stack.pop();
+      segmentStart = index + 1;
+    } else if (character === ";") {
+      segmentStart = index + 1;
+    }
+  }
+  return stack.filter(Boolean);
+}
+
+function selectorAt(source, offset) {
+  if (source.kind === "attribute") return source.name || "[style]";
+  const context = cssRuleContextAt(source.text, offset);
+  const selector =
+    context.findLast((header) => !header.trimStart().startsWith("@")) ||
+    context.at(-1) ||
+    "(stylesheet root)";
+  return selector.replace(/\s+/g, " ").trim();
+}
+
+function propertyAt(text, offset) {
+  const boundary = Math.max(
+    text.lastIndexOf(";", offset),
+    text.lastIndexOf("{", offset),
+  );
+  return text
+    .substring(boundary + 1, offset)
+    .match(/^\s*(--[\w-]+|[\w-]+)\s*:/)?.[1] || "custom property";
+}
+
+function readableDocumentUrl(value) {
+  if (!value) return "current document";
+  try {
+    const url = new URL(value);
+    return `${url.host}${url.pathname}`;
+  } catch {
+    return value;
+  }
+}
+
+function sourceLocation(source, offset) {
+  const line = source.text.substring(0, offset).split("\n").length;
+  if (source.href) {
+    return {
+      label: `${source.name || source.href}:${line}`,
+      title: source.href,
+    };
+  }
+  const documentName = readableDocumentUrl(source.documentUrl);
+  if (source.kind === "runtime") {
+    return {
+      label: `inline <style> (${source.name}) in ${documentName}:${line}`,
+      title: source.documentUrl || source.name,
+    };
+  }
+  if (source.kind === "attribute") {
+    return {
+      label: `style attribute on ${source.name} in ${documentName}`,
+      title: source.documentUrl || source.name,
+    };
+  }
+  if (source.kind === "adopted") {
+    return {
+      label: `adopted stylesheet (${source.name}) in ${documentName}:${line}`,
+      title: source.documentUrl || source.name,
+    };
+  }
+  return {
+    label: `${source.name || source.id}:${line}`,
+    title: source.documentUrl || source.name || source.id,
+  };
+}
+
+function affectedColorReferences(store, entry) {
+  const sources = new Map(store.state.cssSources.map((source) => [source.id, source]));
+  const references = [];
+  const add = (source, offset, property, kind = "declaration") => {
+    if (!source) return;
+    const location = sourceLocation(source, offset);
+    references.push({
+      selector: selectorAt(source, offset),
+      property,
+      source: location.label,
+      sourceTitle: location.title,
+      kind,
+    });
+  };
+
+  if (entry.name?.startsWith("--")) {
+    const escapedName = entry.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const usagePattern = new RegExp(
+      `var\\(\\s*${escapedName}(?=\\s*[,\\)])`,
+      "gi",
+    );
+    for (const source of sources.values()) {
+      let match;
+      while ((match = usagePattern.exec(source.text))) {
+        add(source, match.index, propertyAt(source.text, match.index), "usage");
+      }
+    }
+  }
+
+  if (!references.length) {
+    for (const occurrence of entry.occurrences) {
+      add(
+        sources.get(occurrence.sourceId),
+        occurrence.start,
+        occurrence.property,
+        entry.name ? "definition" : "declaration",
+      );
+    }
+  }
+
+  const unique = new Map();
+  for (const reference of references) {
+    const key = `${reference.selector}\n${reference.property}\n${reference.source}`;
+    if (!unique.has(key)) unique.set(key, reference);
+  }
+  return Array.from(unique.values());
+}
+
+function closeColorUsagePopup() {
+  if (!openColorUsagePopup) return;
+  openColorUsagePopup.button.setAttribute("aria-expanded", "false");
+  openColorUsagePopup.popup.remove();
+  openColorUsagePopup = null;
+}
+
+function toggleColorUsagePopup(store, entry, row, button) {
+  if (openColorUsagePopup?.button === button) {
+    closeColorUsagePopup();
+    return;
+  }
+  closeColorUsagePopup();
+  const references = affectedColorReferences(store, entry);
+  const popup = document.createElement("div");
+  popup.className = "color-usage-popup";
+  popup.title = "";
+  popup.setAttribute("role", "dialog");
+  popup.setAttribute("aria-label", "Affected CSS selectors");
+
+  const heading = document.createElement("strong");
+  heading.textContent = "Affected selectors";
+  const note = document.createElement("span");
+  note.className = "color-usage-note";
+  note.textContent = entry.name
+    ? references.some((reference) => reference.kind === "usage")
+      ? "Selectors that reference this variable"
+      : "Variable definition; no var() usage was found"
+    : "Declarations containing this color";
+  popup.append(heading, note);
+
+  const list = document.createElement("div");
+  list.className = "color-usage-list";
+  for (const reference of references.slice(0, 60)) {
+    const item = document.createElement("div");
+    item.className = "color-usage-item";
+    const selector = document.createElement("code");
+    selector.textContent = reference.selector;
+    const property = document.createElement("span");
+    property.className = "color-usage-property";
+    property.textContent = reference.property;
+    const location = document.createElement("span");
+    location.className = "color-usage-source";
+    location.textContent = `Source: ${reference.source}`;
+    location.title = reference.sourceTitle;
+    item.append(selector, property, location);
+    list.append(item);
+  }
+  if (!references.length) {
+    list.textContent = "No source reference is available.";
+  } else if (references.length > 60) {
+    const remainder = document.createElement("span");
+    remainder.className = "color-usage-note";
+    remainder.textContent = `+${references.length - 60} more references`;
+    list.append(remainder);
+  }
+  popup.append(list);
+  row.append(popup);
+  button.setAttribute("aria-expanded", "true");
+  openColorUsagePopup = { button, popup };
+}
+
 function renderColors(store) {
   clearColorHighlight();
+  closeColorUsagePopup();
   const { state } = store;
   const editable = storeIsEditable(store);
   colorRows.clear();
@@ -694,6 +911,17 @@ function renderColors(store) {
       !editable ||
       (!state.replacements.has(entry.id) &&
         !state.alphaOverrides.has(entry.id));
+
+    const usage = document.createElement("button");
+    usage.type = "button";
+    usage.className = "color-usage-button";
+    usage.textContent = "</>";
+    usage.setAttribute("aria-label", "Show affected CSS selectors");
+    usage.setAttribute("aria-expanded", "false");
+    usage.dataset.tooltip = "Show affected selectors and source files";
+    usage.addEventListener("click", () => {
+      toggleColorUsagePopup(store, entry, row, usage);
+    });
 
     colorInput.addEventListener("input", () => {
       state.replacements.set(entry.id, colorInput.value);
@@ -746,7 +974,7 @@ function renderColors(store) {
       }, 0);
     });
 
-    row.append(colorInput, copy, reset, alpha);
+    row.append(colorInput, copy, usage, reset, alpha);
     elements.colorList.append(row);
   }
 }
@@ -1643,6 +1871,18 @@ renderBuildState();
 recoverBuildPreview().catch(() => {});
 loadActiveSession();
 window.addEventListener("pagehide", clearColorHighlight);
+document.addEventListener("pointerdown", (event) => {
+  if (
+    openColorUsagePopup &&
+    event.target !== openColorUsagePopup.button &&
+    !openColorUsagePopup.popup.contains(event.target)
+  ) {
+    closeColorUsagePopup();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeColorUsagePopup();
+});
 chrome.storage.sync
   .get({ [COLOR_HIGHLIGHT_SETTING]: false })
   .then((settings) => {

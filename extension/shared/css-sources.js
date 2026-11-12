@@ -14,6 +14,7 @@ export function toSerializableCssSource(source) {
     text: source.text,
     order: source.order,
     href: source.href,
+    documentUrl: source.documentUrl,
   };
 }
 
@@ -65,6 +66,7 @@ export function createCssSourceStore(dependencies) {
       appliedText: source.appliedText ?? existing?.appliedText ?? source.text ?? "",
       order: source.order ?? state.cssSources.length,
       href: source.href || null,
+      documentUrl: source.documentUrl ?? existing?.documentUrl ?? null,
       owner: source.owner ?? null,
       occurrences: [],
     };

@@ -850,6 +850,7 @@ function namespaceFrameSnapshot(frameData, order) {
       ...source,
       id: externalSourceId(frameId, documentId, source.id),
       name: `${frameName}${source.name}`,
+      documentUrl: frameData.url || "",
       order: order.value++,
     })),
     unreadableStylesheets: (

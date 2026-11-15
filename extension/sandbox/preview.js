@@ -689,6 +689,28 @@
       return false;
     }
 
+    function inspectorColorsInValue(value) {
+      const colors = [];
+      const seen = new Set();
+      const pattern = /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/gi;
+      let match;
+      while ((match = pattern.exec(value))) {
+        let candidate = match[0];
+        if (!candidate.startsWith("#")) {
+          const open = value.indexOf("(", match.index);
+          const close = highlightClosingParenthesis(value, open);
+          if (close < 0) continue;
+          candidate = value.substring(match.index, close + 1);
+          pattern.lastIndex = close + 1;
+        }
+        const canonical = canonicalHighlightColor(candidate);
+        if (!canonical || seen.has(canonical)) continue;
+        seen.add(canonical);
+        colors.push(candidate);
+      }
+      return colors;
+    }
+
     function highlightComputedProperties(sourceProperties) {
       if (
         !sourceProperties?.length ||
@@ -868,15 +890,27 @@
         if (!computedCache.has(owner)) computedCache.set(owner, getComputedStyle(owner));
         return computedCache.get(owner);
       };
-      const add = (owner, property) => {
+      const addColor = (property, color, priority) => {
+        const canonical = canonicalHighlightColor(color);
+        if (!canonical) return false;
+        const key = `${property}:${canonical}`;
+        if (seen.has(key)) return true;
+        seen.add(key);
+        candidates.push({ property, color, priority });
+        return true;
+      };
+      const add = (owner, property, priority) => {
         const value = computed(owner).getPropertyValue(property).trim();
         if (!value || value === "none" || value === "transparent" || value === "rgba(0, 0, 0, 0)") return false;
-        const key = `${property}:${value}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          candidates.push({ property, color: value });
+        return addColor(property, value, priority);
+      };
+      const addComplex = (owner, property, priority) => {
+        const value = computed(owner).getPropertyValue(property).trim();
+        let added = false;
+        for (const color of inspectorColorsInValue(value)) {
+          added = addColor(property, color, priority) || added;
         }
-        return true;
+        return added;
       };
       const style = computed(element);
       const rect = element.getBoundingClientRect();
@@ -890,26 +924,31 @@
         const width = parseFloat(style.getPropertyValue(widthName));
         const borderStyle = style.getPropertyValue(styleName);
         if (width > 0 && !["none", "hidden"].includes(borderStyle) && distance >= 0 && distance <= width) {
-          add(element, property);
+          add(element, property, 100);
         }
       }
       if (element.namespaceURI === "http://www.w3.org/2000/svg") {
-        add(element, "fill");
-        add(element, "stroke");
+        add(element, "fill", 96);
+        add(element, "stroke", 95);
       }
       const textHit = pointHitsText(element, x, y);
-      if (textHit) add(element, "color");
+      if (textHit) {
+        add(element, "color", 98);
+        add(element, "text-decoration-color", 94);
+        addComplex(element, "text-shadow", 92);
+      }
       let background = element;
+      let backgroundDepth = 0;
       while (background) {
-        if (add(background, "background-color")) break;
+        addComplex(background, "background-image", 90 - backgroundDepth);
+        if (add(background, "background-color", 86 - backgroundDepth)) break;
         const root = background.getRootNode();
         background = background.parentElement || root.host || null;
+        backgroundDepth++;
       }
-      if (!textHit) add(element, "color");
-      for (const property of ["outline-color", "text-decoration-color", "column-rule-color", "caret-color"]) {
-        add(element, property);
-      }
-      return candidates;
+      addComplex(element, "box-shadow", 82);
+      addComplex(element, "filter", 80);
+      return candidates.sort((left, right) => right.priority - left.priority);
     }
 
     function deepestElement(x, y) {

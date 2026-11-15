@@ -1262,6 +1262,15 @@ async function toggleInspector(mode) {
   try {
     clearColorHighlight();
     const nextMode = inspectorMode === mode ? "off" : mode;
+    if (nextMode !== "off") {
+      if (applyTimer) {
+        clearTimeout(applyTimer);
+        applyTimer = null;
+        await applyStore(store);
+      } else {
+        await store.applyQueue.catch(() => {});
+      }
+    }
     if (activeMode === "build") {
       postToBuildPreview(SANDBOX_TYPES.INSPECT, { mode: nextMode });
     } else if (nextMode === "off") {
@@ -1289,34 +1298,59 @@ async function selectInspectedColor(candidates) {
   const store = await activeStore();
   if (!store || !Array.isArray(candidates)) return;
   try {
-    let selected = null;
-    let selectedCandidate = null;
-    for (const candidate of candidates) {
+    let selection = null;
+    const candidatePriorities = candidates.map((candidate, index) =>
+      Number.isFinite(candidate.priority)
+        ? candidate.priority
+        : Math.max(0, 70 - index),
+    );
+    const highestPriority = Math.max(...candidatePriorities, 0);
+    const propertyCache = new Map();
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+      const candidate = candidates[candidateIndex];
+      const priority = candidatePriorities[candidateIndex];
+      if (priority < highestPriority - 5) continue;
       const canonical = colorAdapter.toCanonical(candidate.color);
       if (!canonical) continue;
-      const matches = store.state.colorEntries.filter(
-        (entry) => effectiveCanonical(entry, store.state) === canonical,
-      );
-      if (!matches.length) continue;
-      selected = matches.sort((left, right) => {
-        const leftProperty = inspectedPropertyRank(left, candidate.property);
-        const rightProperty = inspectedPropertyRank(right, candidate.property);
-        if (leftProperty !== rightProperty) return rightProperty - leftProperty;
-        if ((left.type === "variable") !== (right.type === "variable")) {
-          return left.type === "variable" ? 1 : -1;
+      for (const entry of store.state.colorEntries) {
+        const colorRank = inspectedColorRank(entry, store.state, canonical);
+        if (!colorRank) continue;
+        const propertyRank = inspectedPropertyRank(
+          entry,
+          candidate.property,
+          store,
+          propertyCache,
+        );
+        const modified =
+          store.state.replacements.has(entry.id) ||
+          store.state.alphaOverrides.has(entry.id);
+        const direct = entry.type === "variable" ? 0 : 1;
+        const score =
+          priority * 10000 +
+          propertyRank * 1000 +
+          colorRank * 100 +
+          Number(modified) * 10 +
+          direct;
+        if (!selection || score > selection.score) {
+          selection = { entry, candidate, score };
         }
-        return right.count - left.count;
-      })[0];
-      selectedCandidate = candidate;
-      break;
+      }
     }
+
+    const selected = selection?.entry || null;
+    const selectedCandidate = selection?.candidate || null;
 
     for (const row of colorRows.values()) {
       row.classList.remove("inspected", "inspect-arrival");
     }
     clearInspectorUi();
     if (!selected) {
-      setStatus("The rendered color is not present in the editable CSS sources.", "error");
+      setStatus(
+        candidates.length
+          ? "The clicked paint comes from a browser default, image, or CSS source that is not editable."
+          : "No editable painted color was found at that point. Try clicking directly on text, a fill, border, shadow, or background.",
+        "error",
+      );
       return;
     }
     await setPanelOpen(elements.colorsPanel, true);
@@ -1342,9 +1376,51 @@ async function selectInspectedColor(candidates) {
   }
 }
 
-function inspectedPropertyRank(entry, renderedProperty) {
+function canonicalRgba(canonical) {
+  if (canonical?.startsWith("#") && canonical.length === 7) {
+    return [
+      parseInt(canonical.slice(1, 3), 16),
+      parseInt(canonical.slice(3, 5), 16),
+      parseInt(canonical.slice(5, 7), 16),
+      1,
+    ];
+  }
+  const match = canonical?.match(
+    /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/,
+  );
+  return match
+    ? [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4] ?? 1)]
+    : null;
+}
+
+function canonicalColorsClose(left, right) {
+  if (left === right) return true;
+  const leftRgba = canonicalRgba(left);
+  const rightRgba = canonicalRgba(right);
+  if (!leftRgba || !rightRgba) return false;
+  return (
+    Math.max(
+      Math.abs(leftRgba[0] - rightRgba[0]),
+      Math.abs(leftRgba[1] - rightRgba[1]),
+      Math.abs(leftRgba[2] - rightRgba[2]),
+    ) <= 1 &&
+    Math.abs(leftRgba[3] - rightRgba[3]) <= 0.005
+  );
+}
+
+function inspectedColorRank(entry, state, renderedCanonical) {
+  const effective = effectiveCanonical(entry, state);
+  if (effective === renderedCanonical) return 4;
+  if (canonicalColorsClose(effective, renderedCanonical)) return 3;
+  if (entry.canonical === renderedCanonical) return 2;
+  if (canonicalColorsClose(entry.canonical, renderedCanonical)) return 1;
+  return 0;
+}
+
+function inspectedPropertyRank(entry, renderedProperty, store, propertyCache) {
   const relatedProperties = {
     "background-color": ["background"],
+    "background-image": ["background"],
     "border-top-color": ["border", "border-color", "border-top"],
     "border-right-color": ["border", "border-color", "border-right"],
     "border-bottom-color": ["border", "border-color", "border-bottom"],
@@ -1354,9 +1430,16 @@ function inspectedPropertyRank(entry, renderedProperty) {
     "column-rule-color": ["column-rule"],
   };
   let rank = 0;
-  for (const occurrence of entry.occurrences) {
-    if (occurrence.property === renderedProperty) return 2;
-    if (relatedProperties[renderedProperty]?.includes(occurrence.property)) {
+  let properties = propertyCache.get(entry.id);
+  if (!properties) {
+    properties = entry.name
+      ? affectedColorReferences(store, entry).map((reference) => reference.property)
+      : entry.occurrences.map((occurrence) => occurrence.property);
+    propertyCache.set(entry.id, properties);
+  }
+  for (const property of properties) {
+    if (property === renderedProperty) return 2;
+    if (relatedProperties[renderedProperty]?.includes(property)) {
       rank = 1;
     }
   }

@@ -715,6 +715,28 @@
     return false;
   }
 
+  function colorsInComputedValue(value) {
+    const colors = [];
+    const seen = new Set();
+    const tokenPattern = /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/gi;
+    let match;
+    while ((match = tokenPattern.exec(value))) {
+      let candidate = match[0];
+      if (!candidate.startsWith("#")) {
+        const open = value.indexOf("(", match.index);
+        const close = closingColorParenthesis(value, open);
+        if (close < 0) continue;
+        candidate = value.substring(match.index, close + 1);
+        tokenPattern.lastIndex = close + 1;
+      }
+      const canonical = canonicalColor(candidate);
+      if (!canonical || seen.has(canonical)) continue;
+      seen.add(canonical);
+      colors.push(candidate);
+    }
+    return colors;
+  }
+
   function computedPropertiesForHighlight(sourceProperties) {
     const all = [...INSPECTED_COLOR_PROPERTIES, ...COMPLEX_COLOR_PROPERTIES];
     if (
@@ -1000,7 +1022,16 @@
     };
     const candidates = [];
     const seen = new Set();
-    const addCandidate = (owner, property) => {
+    const addColorCandidate = (property, color, priority) => {
+      const canonical = canonicalColor(color);
+      if (!canonical) return false;
+      const key = `${property}:${canonical}`;
+      if (seen.has(key)) return true;
+      seen.add(key);
+      candidates.push({ property, color, priority });
+      return true;
+    };
+    const addCandidate = (owner, property, priority) => {
       const ownerComputed = getComputed(owner);
       if (!isRenderedColorProperty(owner, ownerComputed, property)) return false;
       const color = ownerComputed.getPropertyValue(property).trim();
@@ -1012,11 +1043,15 @@
       ) {
         return false;
       }
-      const key = `${property}:${color}`;
-      if (seen.has(key)) return true;
-      seen.add(key);
-      candidates.push({ property, color });
-      return true;
+      return addColorCandidate(property, color, priority);
+    };
+    const addComplexCandidates = (owner, property, priority) => {
+      const value = getComputed(owner).getPropertyValue(property).trim();
+      let added = false;
+      for (const color of colorsInComputedValue(value)) {
+        added = addColorCandidate(property, color, priority) || added;
+      }
+      return added;
     };
 
     for (const property of borderPropertiesAtPoint(
@@ -1025,28 +1060,48 @@
       clientX,
       clientY,
     )) {
-      addCandidate(element, property);
+      addCandidate(element, property, 100);
     }
     if (element.namespaceURI === "http://www.w3.org/2000/svg") {
-      addCandidate(element, "fill");
-      addCandidate(element, "stroke");
+      addCandidate(element, "fill", 96);
+      addCandidate(element, "stroke", 95);
     }
 
     const textHit = pointHitsText(element, clientX, clientY);
-    if (textHit) addCandidate(element, "color");
+    if (textHit) {
+      addCandidate(element, "color", 98);
+      addCandidate(element, "text-decoration-color", 94);
+      addComplexCandidates(element, "text-shadow", 92);
+    }
 
     let backgroundOwner = element;
+    let backgroundDepth = 0;
     while (backgroundOwner) {
-      if (addCandidate(backgroundOwner, "background-color")) break;
+      addComplexCandidates(
+        backgroundOwner,
+        "background-image",
+        90 - backgroundDepth,
+      );
+      if (
+        addCandidate(
+          backgroundOwner,
+          "background-color",
+          86 - backgroundDepth,
+        )
+      ) {
+        break;
+      }
       const root = backgroundOwner.getRootNode();
       backgroundOwner = backgroundOwner.parentElement || root.host || null;
+      backgroundDepth++;
     }
 
-    if (!textHit) addCandidate(element, "color");
-    for (const property of INSPECTED_COLOR_PROPERTIES) {
-      addCandidate(element, property);
+    addComplexCandidates(element, "box-shadow", 82);
+    addComplexCandidates(element, "filter", 80);
+    if (isRenderedColorProperty(element, computed, "outline-color")) {
+      addCandidate(element, "outline-color", 72);
     }
-    return candidates;
+    return candidates.sort((left, right) => right.priority - left.priority);
   }
 
   function sendInspectResult(element, clientX, clientY) {

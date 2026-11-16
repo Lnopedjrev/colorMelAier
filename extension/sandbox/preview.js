@@ -326,6 +326,7 @@
       "border-bottom-color", "border-left-color", "outline-color",
       "text-decoration-color", "column-rule-color", "caret-color", "fill",
       "stroke", "background-image", "box-shadow", "text-shadow", "filter",
+      "-webkit-text-fill-color", "-webkit-text-stroke-color",
     ];
     const records = new Map();
     const ownerIds = new WeakMap();
@@ -586,14 +587,24 @@
           if (typeof update.sourceText === "string") {
             record.baseText = update.sourceText;
           }
+          if (
+            record.kind !== "adopted" &&
+            (!record.owner || !record.owner.isConnected)
+          ) {
+            throw new Error(
+              `CSS source ${record.name} is no longer attached. Reload the build preview before applying the edit.`,
+            );
+          }
           if (record.kind === "attribute") {
-            record.owner?.setAttribute?.("style", update.text);
-            record.lastAppliedText = record.owner?.getAttribute?.("style") || update.text;
+            record.owner.setAttribute("style", update.text);
+            record.lastAppliedText = record.owner.getAttribute("style") || update.text;
           } else if (record.kind === "adopted") {
-            record.owner?.replaceSync?.(update.text);
+            if (typeof record.owner?.replaceSync !== "function") {
+              throw new Error(`Adopted stylesheet ${record.name} is no longer editable.`);
+            }
+            record.owner.replaceSync(update.text);
             record.lastAppliedText = serializeSheet(record.owner);
           } else if (record.kind === "linked") {
-            if (!record.owner?.isConnected) continue;
             let patch = record.patch;
             if (!patch) {
               patch = prepareLinkedPatch(record);
@@ -605,11 +616,11 @@
             if (!patch.sheet) {
               patch.remove();
               record.patch = null;
-              continue;
+              throw new Error(`The build blocked the edited stylesheet ${record.name}.`);
             }
             record.owner.disabled = true;
             record.lastAppliedText = patch.textContent;
-          } else if (record.owner?.isConnected) {
+          } else {
             record.owner.textContent = update.text;
             record.lastAppliedText = record.owner.textContent || "";
           }
@@ -866,15 +877,39 @@
       const range = !position ? document.caretRangeFromPoint?.(x, y) : null;
       const node = position?.offsetNode || range?.startContainer;
       const offset = position?.offset ?? range?.startOffset ?? 0;
-      if (!node || node.nodeType !== Node.TEXT_NODE || !element.contains(node)) return false;
-      const text = node.textContent || "";
-      for (const index of [offset, offset - 1]) {
-        if (index < 0 || index >= text.length || !text[index].trim()) continue;
-        const character = document.createRange();
-        character.setStart(node, index);
-        character.setEnd(node, index + 1);
+      if (node?.nodeType === Node.TEXT_NODE && element.contains(node)) {
+        const text = node.textContent || "";
+        for (const index of [offset, offset - 1]) {
+          if (index < 0 || index >= text.length || !text[index].trim()) continue;
+          const character = document.createRange();
+          character.setStart(node, index);
+          character.setEnd(node, index + 1);
+          if (
+            Array.from(character.getClientRects()).some(
+              (rect) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom,
+            )
+          ) return true;
+        }
+      }
+
+      const walker = document.createTreeWalker(
+        element,
+        NodeFilter.SHOW_TEXT,
+        {
+          acceptNode(textNode) {
+            return textNode.textContent?.trim()
+              ? NodeFilter.FILTER_ACCEPT
+              : NodeFilter.FILTER_REJECT;
+          },
+        },
+      );
+      const textRange = document.createRange();
+      let checked = 0;
+      let textNode;
+      while ((textNode = walker.nextNode()) && checked++ < 300) {
+        textRange.selectNodeContents(textNode);
         if (
-          Array.from(character.getClientRects()).some(
+          Array.from(textRange.getClientRects()).some(
             (rect) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom,
           )
         ) return true;
@@ -884,31 +919,57 @@
 
     function collectColors(element, x, y) {
       const candidates = [];
-      const seen = new Set();
+      const candidatesByKey = new Map();
       const computedCache = new WeakMap();
       const computed = (owner) => {
         if (!computedCache.has(owner)) computedCache.set(owner, getComputedStyle(owner));
         return computedCache.get(owner);
       };
-      const addColor = (property, color, priority) => {
+      const variableCache = new WeakMap();
+      const matchingVariables = (owner, canonical) => {
+        let ownerCache = variableCache.get(owner);
+        if (!ownerCache) {
+          ownerCache = new Map();
+          variableCache.set(owner, ownerCache);
+        }
+        if (ownerCache.has(canonical)) return ownerCache.get(canonical);
+        const style = computed(owner);
+        const variables = [];
+        for (let index = 0; index < style.length; index++) {
+          const name = style[index];
+          if (!name?.startsWith("--")) continue;
+          const value = style.getPropertyValue(name).trim();
+          if (value && highlightValueContains(value, canonical)) variables.push(name);
+        }
+        ownerCache.set(canonical, variables);
+        return variables;
+      };
+      const addColor = (owner, property, color, priority) => {
         const canonical = canonicalHighlightColor(color);
-        if (!canonical) return false;
+        if (!canonical || canonical.endsWith(", 0)")) return false;
         const key = `${property}:${canonical}`;
-        if (seen.has(key)) return true;
-        seen.add(key);
-        candidates.push({ property, color, priority });
+        const variables = matchingVariables(owner, canonical);
+        const existing = candidatesByKey.get(key);
+        if (existing) {
+          existing.variables = Array.from(new Set([...existing.variables, ...variables]));
+          existing.priority = Math.max(existing.priority, priority);
+          return true;
+        }
+        const candidate = { property, color, priority, variables };
+        candidatesByKey.set(key, candidate);
+        candidates.push(candidate);
         return true;
       };
       const add = (owner, property, priority) => {
         const value = computed(owner).getPropertyValue(property).trim();
         if (!value || value === "none" || value === "transparent" || value === "rgba(0, 0, 0, 0)") return false;
-        return addColor(property, value, priority);
+        return addColor(owner, property, value, priority);
       };
       const addComplex = (owner, property, priority) => {
         const value = computed(owner).getPropertyValue(property).trim();
         let added = false;
         for (const color of inspectorColorsInValue(value)) {
-          added = addColor(property, color, priority) || added;
+          added = addColor(owner, property, color, priority) || added;
         }
         return added;
       };
@@ -933,8 +994,21 @@
       }
       const textHit = pointHitsText(element, x, y);
       if (textHit) {
-        add(element, "color", 98);
-        add(element, "text-decoration-color", 94);
+        const textFill = style.getPropertyValue("-webkit-text-fill-color").trim();
+        const textColor = style.getPropertyValue("color").trim();
+        const fillCanonical = canonicalHighlightColor(textFill);
+        const textCanonical = canonicalHighlightColor(textColor);
+        if (fillCanonical?.endsWith(", 0)")) {
+          addComplex(element, "background-image", 100);
+        } else if (fillCanonical && fillCanonical !== textCanonical) {
+          add(element, "-webkit-text-fill-color", 100);
+        } else {
+          add(element, "color", 100);
+        }
+        if (parseFloat(style.getPropertyValue("-webkit-text-stroke-width")) > 0) {
+          add(element, "-webkit-text-stroke-color", 99);
+        }
+        add(element, "text-decoration-color", 96);
         addComplex(element, "text-shadow", 92);
       }
       let background = element;

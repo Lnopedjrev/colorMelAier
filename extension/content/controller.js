@@ -36,6 +36,8 @@
     "caret-color",
     "fill",
     "stroke",
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
   ];
   const COMPLEX_COLOR_PROPERTIES = [
     "background-image",
@@ -583,14 +585,25 @@
       return;
     }
 
+    if (
+      record.kind !== "adopted" &&
+      (!record.owner || !record.owner.isConnected)
+    ) {
+      throw new Error(
+        `CSS source ${record.name} is no longer attached to the page. Rescan before applying the edit.`,
+      );
+    }
+
     if (record.kind === "attribute") {
-      if (record.owner?.isConnected) record.owner.setAttribute("style", nextText);
+      record.owner.setAttribute("style", nextText);
       record.lastAppliedText = record.owner?.getAttribute("style") || nextText;
     } else if (record.kind === "adopted") {
-      record.owner?.replaceSync?.(nextText);
+      if (typeof record.owner?.replaceSync !== "function") {
+        throw new Error(`Adopted stylesheet ${record.name} is no longer editable.`);
+      }
+      record.owner.replaceSync(nextText);
       record.lastAppliedText = serializeStyleSheet(record.owner).text;
     } else if (record.kind === "linked") {
-      if (!record.owner?.isConnected) return;
       if (!record.patch) {
         record.patch = prepareLinkedPatch(record);
         record.owner.after(record.patch);
@@ -609,7 +622,6 @@
       record.owner.disabled = true;
       record.lastAppliedText = record.patch.textContent;
     } else {
-      if (!record.owner?.isConnected) return;
       record.owner.textContent = nextText;
       record.lastAppliedText = record.owner.textContent || "";
     }
@@ -929,15 +941,43 @@
       node = range?.startContainer;
       offset = range?.startOffset ?? 0;
     }
-    if (!node || node.nodeType !== Node.TEXT_NODE || !element.contains(node)) {
-      return false;
+    if (node?.nodeType === Node.TEXT_NODE && element.contains(node)) {
+      const text = node.textContent || "";
+      for (const index of [offset, offset - 1]) {
+        if (index < 0 || index >= text.length || !text[index].trim()) continue;
+        const range = document.createRange();
+        range.setStart(node, index);
+        range.setEnd(node, index + 1);
+        if (
+          Array.from(range.getClientRects()).some(
+            (rect) =>
+              clientX >= rect.left &&
+              clientX <= rect.right &&
+              clientY >= rect.top &&
+              clientY <= rect.bottom,
+          )
+        ) {
+          return true;
+        }
+      }
     }
-    const text = node.textContent || "";
-    for (const index of [offset, offset - 1]) {
-      if (index < 0 || index >= text.length || !text[index].trim()) continue;
-      const range = document.createRange();
-      range.setStart(node, index);
-      range.setEnd(node, index + 1);
+
+    const walker = document.createTreeWalker(
+      element,
+      NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(textNode) {
+          return textNode.textContent?.trim()
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_REJECT;
+        },
+      },
+    );
+    const range = document.createRange();
+    let checked = 0;
+    let textNode;
+    while ((textNode = walker.nextNode()) && checked++ < 300) {
+      range.selectNodeContents(textNode);
       if (
         Array.from(range.getClientRects()).some(
           (rect) =>
@@ -1021,14 +1061,42 @@
       return computedStyles.get(owner);
     };
     const candidates = [];
-    const seen = new Set();
-    const addColorCandidate = (property, color, priority) => {
+    const candidatesByKey = new Map();
+    const variableCache = new WeakMap();
+    const matchingVariables = (owner, canonical) => {
+      let ownerCache = variableCache.get(owner);
+      if (!ownerCache) {
+        ownerCache = new Map();
+        variableCache.set(owner, ownerCache);
+      }
+      if (ownerCache.has(canonical)) return ownerCache.get(canonical);
+      const style = getComputed(owner);
+      const variables = [];
+      for (let index = 0; index < style.length; index++) {
+        const name = style[index];
+        if (!name?.startsWith("--")) continue;
+        const value = style.getPropertyValue(name).trim();
+        if (value && valueContainsColor(value, canonical)) variables.push(name);
+      }
+      ownerCache.set(canonical, variables);
+      return variables;
+    };
+    const addColorCandidate = (owner, property, color, priority) => {
       const canonical = canonicalColor(color);
-      if (!canonical) return false;
+      if (!canonical || canonical.endsWith(", 0)")) return false;
       const key = `${property}:${canonical}`;
-      if (seen.has(key)) return true;
-      seen.add(key);
-      candidates.push({ property, color, priority });
+      const variables = matchingVariables(owner, canonical);
+      const existing = candidatesByKey.get(key);
+      if (existing) {
+        existing.variables = Array.from(
+          new Set([...existing.variables, ...variables]),
+        );
+        existing.priority = Math.max(existing.priority, priority);
+        return true;
+      }
+      const candidate = { property, color, priority, variables };
+      candidatesByKey.set(key, candidate);
+      candidates.push(candidate);
       return true;
     };
     const addCandidate = (owner, property, priority) => {
@@ -1043,13 +1111,13 @@
       ) {
         return false;
       }
-      return addColorCandidate(property, color, priority);
+      return addColorCandidate(owner, property, color, priority);
     };
     const addComplexCandidates = (owner, property, priority) => {
       const value = getComputed(owner).getPropertyValue(property).trim();
       let added = false;
       for (const color of colorsInComputedValue(value)) {
-        added = addColorCandidate(property, color, priority) || added;
+        added = addColorCandidate(owner, property, color, priority) || added;
       }
       return added;
     };
@@ -1069,8 +1137,25 @@
 
     const textHit = pointHitsText(element, clientX, clientY);
     if (textHit) {
-      addCandidate(element, "color", 98);
-      addCandidate(element, "text-decoration-color", 94);
+      const textFill = computed
+        .getPropertyValue("-webkit-text-fill-color")
+        .trim();
+      const textColor = computed.getPropertyValue("color").trim();
+      const fillCanonical = canonicalColor(textFill);
+      const textCanonical = canonicalColor(textColor);
+      if (fillCanonical?.endsWith(", 0)")) {
+        addComplexCandidates(element, "background-image", 100);
+      } else if (fillCanonical && fillCanonical !== textCanonical) {
+        addCandidate(element, "-webkit-text-fill-color", 100);
+      } else {
+        addCandidate(element, "color", 100);
+      }
+      if (
+        parseFloat(computed.getPropertyValue("-webkit-text-stroke-width")) > 0
+      ) {
+        addCandidate(element, "-webkit-text-stroke-color", 99);
+      }
+      addCandidate(element, "text-decoration-color", 96);
       addComplexCandidates(element, "text-shadow", 92);
     }
 

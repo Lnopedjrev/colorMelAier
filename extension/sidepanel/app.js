@@ -923,12 +923,19 @@ function renderColors(store) {
       toggleColorUsagePopup(store, entry, row, usage);
     });
 
-    colorInput.addEventListener("input", () => {
+    const updateColorValue = () => {
       state.replacements.set(entry.id, colorInput.value);
       reset.disabled = false;
       persistStoreEdits(store).catch(() => {});
       scheduleApply(store);
       showColorHighlight(store, entry);
+    };
+    colorInput.addEventListener("input", updateColorValue);
+    colorInput.addEventListener("change", () => {
+      updateColorValue();
+      clearTimeout(applyTimer);
+      applyTimer = null;
+      applyStore(store).catch((error) => setStatus(error.message, "error"));
     });
     reset.addEventListener("click", () => {
       resetEntry(store, entry.id).catch((error) => {
@@ -1324,10 +1331,17 @@ async function selectInspectedColor(candidates) {
         const modified =
           store.state.replacements.has(entry.id) ||
           store.state.alphaOverrides.has(entry.id);
-        const direct = entry.type === "variable" ? 0 : 1;
+        const candidateVariables = Array.isArray(candidate.variables)
+          ? candidate.variables
+          : [];
+        const variableMatch =
+          entry.name && candidateVariables.includes(entry.name) ? 1 : 0;
+        const direct =
+          candidateVariables.length === 0 && entry.type !== "variable" ? 1 : 0;
         const score =
-          priority * 10000 +
-          propertyRank * 1000 +
+          priority * 100000 +
+          propertyRank * 10000 +
+          variableMatch * 1000 +
           colorRank * 100 +
           Number(modified) * 10 +
           direct;
@@ -1421,6 +1435,8 @@ function inspectedPropertyRank(entry, renderedProperty, store, propertyCache) {
   const relatedProperties = {
     "background-color": ["background"],
     "background-image": ["background"],
+    "-webkit-text-fill-color": ["color"],
+    "-webkit-text-stroke-color": ["-webkit-text-stroke"],
     "border-top-color": ["border", "border-color", "border-top"],
     "border-right-color": ["border", "border-color", "border-right"],
     "border-bottom-color": ["border", "border-color", "border-bottom"],
